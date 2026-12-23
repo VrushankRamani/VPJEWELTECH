@@ -1,21 +1,22 @@
-/// Synchronization state stored on locally persisted records.
+/// Tracks local persistence and optional cloud synchronization state.
 ///
-/// Rule 14: A record must never be marked [synced] until the server explicitly
-/// acknowledges success.
+/// A record must never be marked [synced] until the cloud server explicitly
+/// confirms persistence.
 enum SyncStatus {
-  pending('pending', 'Pending'),
-  syncing('syncing', 'Syncing'),
+  localOnly('local_only', 'Local only'),
+  pending('pending', 'Pending sync'),
   synced('synced', 'Synced'),
-  failed('failed', 'Failed'),
+  failed('failed', 'Sync failed'),
   conflict('conflict', 'Conflict');
 
   const SyncStatus(this.dbValue, this.label);
+
   final String dbValue;
   final String label;
 
-  static SyncStatus fromDbValue(String? value) {
+  static SyncStatus fromDb(String? raw) {
     return SyncStatus.values.firstWhere(
-      (s) => s.dbValue == value,
+      (s) => s.dbValue == raw,
       orElse: () => SyncStatus.pending,
     );
   }

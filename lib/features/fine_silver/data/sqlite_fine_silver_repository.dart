@@ -1,518 +1,703 @@
-import 'package:sqflite_common/sqlite_api.dart';
-import 'package:uuid/uuid.dart';
+import '../../../core/database/app_database.dart';
+import '../../../core/database/app_settings_keys.dart';
+import '../../../core/database/document_number_service.dart';
+import '../../../core/database/local_mutation_recorder.dart';
+import '../../../core/services/app_clock.dart';
+import '../../../core/services/id_generator.dart';
+import '../../../core/utils/precision.dart';
+import '../../../shared/models/business_enums.dart';
+import '../../../shared/models/finance.dart';
+import '../../../shared/models/fine_silver.dart';
+import '../../../shared/models/silver_rate.dart';
+import '../../../shared/models/sync_status.dart';
+import '../../ledger/data/sqlite_ledger_repository.dart';
+import '../../payments/data/sqlite_payment_repository.dart';
 
-import '../../../core/database/repositories/sqlite_audit_repository.dart';
-import '../../../core/database/repositories/sqlite_sequence_repository.dart';
-import '../../../core/security/roles.dart';
-import '../../../core/sync/sync_outbox_helper.dart';
-import '../../../core/utils/validators.dart';
-import '../../../shared/models/business_models.dart';
-import '../../../shared/models/precision_values.dart';
-import '../../inventory/data/sqlite_inventory_repository.dart';
-import '../../inventory/domain/inventory_models.dart';
-import '../domain/fine_silver_calculator.dart';
-import '../domain/fine_silver_models.dart';
-import '../domain/fine_silver_repository.dart';
+class RecordFineSilverDepositInput {
+  const RecordFineSilverDepositInput({
+    required this.businessId,
+    required this.customerId,
+    this.holdingType = FineSilverHoldingType.customerOwned,
+    required this.grossWeightMg,
+    required this.touchScaled,
+    this.assayNote,
+    this.verifiedTouchScaled,
+    this.rateLockId,
+    this.agreedRateE4PerG,
+    this.deductionBps = 0,
+    this.directAcceptedValuePaise,
+    this.manualOverrideReason,
+    this.notes,
+    this.receivedAtIso,
+  });
 
-String _fiscalYearCode(DateTime date) {
-  final startYear = date.month >= 4 ? date.year : date.year - 1;
-  final endYear = startYear + 1;
-  return '${(startYear % 100).toString().padLeft(2, '0')}'
-      '${(endYear % 100).toString().padLeft(2, '0')}';
+  final String businessId;
+  final String customerId;
+  final FineSilverHoldingType holdingType;
+  final int grossWeightMg;
+  final int touchScaled;
+  final String? assayNote;
+  final int? verifiedTouchScaled;
+  final String? rateLockId;
+  final int? agreedRateE4PerG;
+  final int deductionBps;
+  final int? directAcceptedValuePaise;
+  final String? manualOverrideReason;
+  final String? notes;
+  final String? receivedAtIso;
 }
 
-final class SqliteFineSilverRepository implements FineSilverRepository {
-  SqliteFineSilverRepository(this._db, {Uuid? uuid})
-    : _uuid = uuid ?? const Uuid();
+class AllocateFineSilverInput {
+  const AllocateFineSilverInput({
+    required this.businessId,
+    required this.depositId,
+    this.orderId,
+    required this.consumedFineWeightMg,
+    this.notes,
+  });
 
-  final Database _db;
-  final Uuid _uuid;
+  final String businessId;
+  final String depositId;
+  final String? orderId;
+  final int consumedFineWeightMg;
+  final String? notes;
+}
 
-  String _lotBalanceSelectSql(String whereClause) =>
-      '''
-    SELECT
-      d.*,
-      c.name AS customer_name,
-      COALESCE((
-        SELECT SUM(CASE WHEN m.movement_type IN ('partial_usage', 'full_usage', 'manufacturing_consumption') THEN ABS(m.fine_weight_delta_mg) ELSE 0 END)
-        FROM fine_silver_movements m
-        WHERE m.business_id = d.business_id AND m.deposit_id = d.id
-      ), 0) AS used_fine_mg,
-      COALESCE((
-        SELECT SUM(CASE WHEN m.movement_type = 'returned_to_customer' THEN ABS(m.fine_weight_delta_mg) ELSE 0 END)
-        FROM fine_silver_movements m
-        WHERE m.business_id = d.business_id AND m.deposit_id = d.id
-      ), 0) AS returned_fine_mg,
-      COALESCE((
-        SELECT SUM(m.fine_weight_delta_mg)
-        FROM fine_silver_movements m
-        WHERE m.business_id = d.business_id AND m.deposit_id = d.id
-      ), 0) AS remaining_fine_mg
-    FROM fine_silver_deposits d
-    INNER JOIN customers c ON c.business_id = d.business_id AND c.id = d.customer_id
-    WHERE $whereClause
-  ''';
+/// Manages customer fine-silver deposit lots and metal allocations.
+///
+/// Strictly separate from cash/financial ledgers and shop-owned raw silver.
+class SqliteFineSilverRepository {
+  SqliteFineSilverRepository({
+    required this._database,
+    required this._idGenerator,
+    required this._clock,
+    required this._mutationRecorder,
+    this._documentNumbers = const DocumentNumberService(),
+  });
 
-  @override
-  Future<List<FineSilverDepositLot>> listDeposits({
+  final AppDatabase _database;
+  final IdGenerator _idGenerator;
+  final AppClock _clock;
+  final LocalMutationRecorder _mutationRecorder;
+  final DocumentNumberService _documentNumbers;
+
+  Future<FineSilverBalanceSummary> getBalanceSummary({
     required String businessId,
     String? customerId,
-    FineSilverOwnershipMode? ownershipFilter,
   }) async {
-    final where = <String>['d.business_id = ?'];
-    final args = <Object?>[businessId];
-    if (customerId != null && customerId.isNotEmpty) {
-      where.add('d.customer_id = ?');
-      args.add(customerId);
-    }
-    if (ownershipFilter != null) {
-      where.add('d.ownership_mode = ?');
-      args.add(ownershipFilter.dbValue);
-    }
+    final whereClause = customerId == null
+        ? 'business_id = ?'
+        : 'business_id = ? AND customer_id = ?';
+    final args = customerId == null
+        ? <Object?>[businessId]
+        : <Object?>[businessId, customerId];
 
-    final rows = await _db.rawQuery(
-      '${_lotBalanceSelectSql(where.join(' AND '))} ORDER BY d.deposit_date DESC, d.created_at DESC',
-      args,
+    final res = await _database.raw.rawQuery('''
+      SELECT
+        COALESCE(SUM(fine_weight_delta_mg), 0) AS total_wt,
+        COALESCE(SUM(value_delta_paise), 0) AS total_val,
+        COUNT(DISTINCT deposit_id) AS lot_cnt
+      FROM fine_silver_movements
+      WHERE $whereClause
+    ''', args);
+
+    return FineSilverBalanceSummary(
+      totalFineWeightMg: res.first['total_wt'] as int? ?? 0,
+      totalValuePaise: res.first['total_val'] as int? ?? 0,
+      lotCount: res.first['lot_cnt'] as int? ?? 0,
     );
-    return rows.map(FineSilverDepositLot.fromMap).toList();
   }
 
-  @override
-  Future<FineSilverDepositLot?> getDepositById({
+  Future<List<FineSilverDeposit>> listDeposits({
     required String businessId,
-    required String depositId,
-  }) async {
-    final rows = await _db.rawQuery(
-      '${_lotBalanceSelectSql('d.business_id = ? AND d.id = ?')} LIMIT 1',
-      [businessId, depositId],
-    );
-    if (rows.isEmpty) return null;
-    return FineSilverDepositLot.fromMap(rows.first);
-  }
-
-  @override
-  Future<List<FineSilverMovementRecord>> listMovements({
-    required String businessId,
-    String? depositId,
     String? customerId,
   }) async {
-    final where = <String>['business_id = ?'];
+    final whereParts = <String>['d.business_id = ?'];
     final args = <Object?>[businessId];
-    if (depositId != null && depositId.isNotEmpty) {
-      where.add('deposit_id = ?');
-      args.add(depositId);
-    }
     if (customerId != null && customerId.isNotEmpty) {
-      where.add('customer_id = ?');
+      whereParts.add('d.customer_id = ?');
       args.add(customerId);
     }
-    final rows = await _db.query(
-      'fine_silver_movements',
-      where: where.join(' AND '),
-      whereArgs: args,
-      orderBy: 'movement_date DESC, created_at DESC',
-    );
-    return rows.map(FineSilverMovementRecord.fromMap).toList();
+
+    final rows = await _database.raw.rawQuery('''
+      SELECT
+        d.*,
+        c.business_name AS customer_name,
+        rl.lock_number AS rate_lock_number,
+        COALESCE((
+          SELECT SUM(m.fine_weight_delta_mg)
+          FROM fine_silver_movements m
+          WHERE m.business_id = d.business_id AND m.deposit_id = d.id
+        ), 0) AS remaining_fine_weight_mg,
+        COALESCE((
+          SELECT SUM(m.value_delta_paise)
+          FROM fine_silver_movements m
+          WHERE m.business_id = d.business_id AND m.deposit_id = d.id
+        ), 0) AS remaining_value_paise
+      FROM fine_silver_deposits d
+      JOIN customers c ON c.id = d.customer_id AND c.business_id = d.business_id
+      LEFT JOIN rate_locks rl ON rl.id = d.rate_lock_id AND rl.business_id = d.business_id
+      WHERE ${whereParts.join(' AND ')}
+      ORDER BY d.received_at DESC, d.created_at DESC
+    ''', args);
+
+    return rows.map(FineSilverDeposit.fromMap).toList();
   }
 
-  @override
-  Future<int> getCustomerMetalBalanceFineMg({
-    required String businessId,
-    required String customerId,
-  }) async {
-    final rows = await _db.rawQuery(
-      '''
-      SELECT COALESCE(SUM(m.fine_weight_delta_mg), 0) AS bal
-      FROM fine_silver_movements m
-      INNER JOIN fine_silver_deposits d
-        ON d.business_id = m.business_id AND d.id = m.deposit_id
-      WHERE m.business_id = ?
-        AND m.customer_id = ?
-        AND d.ownership_mode = 'customer_owned'
-      ''',
-      [businessId, customerId],
-    );
-    return (rows.first['bal'] as int?) ?? 0;
-  }
-
-  @override
-  Future<FineSilverDepositLot> createDeposit({
-    required String businessId,
-    required String deviceCode,
-    required bool includeFiscalYear,
-    required CreateFineSilverDepositInput input,
+  Future<FineSilverDeposit> recordDeposit(
+    RecordFineSilverDepositInput input, {
     String? actorProfileId,
-    String? deviceId,
   }) async {
     if (input.grossWeightMg <= 0) {
       throw ArgumentError('Gross weight must be greater than zero.');
     }
-    if (input.appliedRateMicroInrPerG <= 0) {
-      throw ArgumentError('Fine silver rate must be positive.');
+    if (input.touchScaled < 1 || input.touchScaled > 100000) {
+      throw RangeError.range(input.touchScaled, 1, 100000, 'touchScaled');
     }
-    TouchX100(input.declaredTouchX100);
-    if (input.testedTouchX100 != null) TouchX100(input.testedTouchX100!);
-    if (input.manualOverrideTouchX100 != null) {
-      TouchX100(input.manualOverrideTouchX100!);
-      if (input.overrideReason == null ||
-          input.overrideReason!.trim().isEmpty) {
-        throw ArgumentError('A reason is required for manual touch override.');
-      }
+    if (input.deductionBps < 0 || input.deductionBps > 10000) {
+      throw RangeError.range(input.deductionBps, 0, 10000, 'deductionBps');
     }
-
-    // Clearly distinguish declared vs tested vs manual override touch.
-    final TouchBasis basis;
-    final String verificationStatus;
-    final int appliedTouch;
-    if (input.manualOverrideTouchX100 != null) {
-      basis = TouchBasis.manualOverride;
-      verificationStatus = 'overridden';
-      appliedTouch = input.manualOverrideTouchX100!;
-    } else if (input.testedTouchX100 != null) {
-      basis = TouchBasis.tested;
-      verificationStatus = 'verified';
-      appliedTouch = input.testedTouchX100!;
-    } else {
-      basis = TouchBasis.declared;
-      verificationStatus = 'declared_only';
-      appliedTouch = input.declaredTouchX100;
+    if (input.directAcceptedValuePaise != null &&
+        (input.manualOverrideReason == null ||
+            input.manualOverrideReason!.trim().isEmpty)) {
+      throw ArgumentError(
+        'An audit reason is required for a direct agreed-value override.',
+      );
     }
 
-    final calc = FineSilverCalculator.calculate(
-      grossWeightMg: input.grossWeightMg,
-      appliedTouchX100: appliedTouch,
-      appliedRateMicroInrPerG: input.appliedRateMicroInrPerG,
-      valuationMode: input.valuationMode,
-      deductionBasis: input.deductionBasis,
-      deductionPctX10000: input.deductionPctX10000,
-      directAgreedValuePaise: input.directAgreedValuePaise,
-    );
+    final now = _clock.nowIsoUtc();
+    final receivedAt = input.receivedAtIso ?? now;
 
-    final depositId = _uuid.v4();
-    final now = DateTime.now().toUtc().toIso8601String();
-
-    await _db.transaction((txn) async {
+    return _database.transaction((txn) async {
       final custRows = await txn.query(
         'customers',
-        where: 'business_id = ? AND id = ? AND is_deleted = 0',
-        whereArgs: [businessId, input.customerId],
+        columns: ['id', 'business_name'],
+        where: 'business_id = ? AND id = ?',
+        whereArgs: [input.businessId, input.customerId],
         limit: 1,
       );
       if (custRows.isEmpty) {
-        throw ArgumentError('Customer not found in active business.');
+        throw StateError('Customer not found in active business.');
       }
 
-      final fy = includeFiscalYear ? _fiscalYearCode(input.depositDate) : '';
-      final depositNumber = await allocateDocumentNumberInTransaction(
-        txn,
-        businessId: businessId,
-        docType: DocumentType.fineReceipt,
-        deviceCode: deviceCode,
-        fiscalYear: fy,
-        uuid: _uuid,
+      final settingsRows = await txn.query(
+        'business_settings',
+        columns: ['receipt_prefix', 'rounding_policy'],
+        where: 'business_id = ?',
+        whereArgs: [input.businessId],
+        limit: 1,
+      );
+      final prefix = settingsRows.isEmpty
+          ? 'FSD'
+          : (settingsRows.first['receipt_prefix'] as String? ?? 'FSD');
+      final rounding = RoundingPolicy.fromDb(
+        settingsRows.isEmpty
+            ? null
+            : settingsRows.first['rounding_policy'] as String?,
       );
 
-      // Lock the fine silver rate snapshot in `rate_locks`.
-      final lockId = _uuid.v4();
-      final ratePerKg = input.appliedRateMicroInrPerG ~/ 10;
-      await txn.insert('rate_locks', {
-        'id': lockId,
-        'business_id': businessId,
-        'lock_number': 'RLK-$depositNumber',
-        'customer_id': input.customerId,
-        'metal': 'silver',
-        'purity_benchmark': '999',
-        'base_rate_paise_per_kg': ratePerKg > 0 ? ratePerKg : 1,
-        'markup_pct_x10000': 0,
-        'locked_rate_paise_per_kg': ratePerKg > 0 ? ratePerKg : 1,
-        'locked_rate_micro_inr_per_g': input.appliedRateMicroInrPerG,
-        'fine_rate_micro_inr_per_g': input.appliedRateMicroInrPerG,
-        'rate_source': input.rateSource.trim().isEmpty
-            ? 'Manual'
-            : input.rateSource.trim(),
-        'rate_effective_at': input.rateEffectiveAt.toUtc().toIso8601String(),
-        'locked_at': now,
-        'rounding_mode': 'half_up',
-        'calculation_version': 'v1',
-        'entry_source': input.manualOverrideTouchX100 != null
-            ? 'manual_override'
-            : 'order_confirmation',
-        'override_reason': Validators.nullIfBlank(input.overrideReason),
-        'covered_weight_mg': calc.acceptedFineWeightMg,
-        'covered_value_paise': calc.acceptedValuePaise,
-        'remaining_weight_mg': calc.acceptedFineWeightMg,
-        'remaining_value_paise': calc.acceptedValuePaise,
-        'status': 'available',
-        'created_at': now,
-        'updated_at': now,
-        'created_by': actorProfileId,
-        'row_version': 1,
-        'sync_status': 'pending',
-      });
-
-      // Mode B (Outright Purchase): explicit ledger credit + optional business stock.
-      // Mode A (Customer-Owned): NEVER touches cash ledger or business inventory!
-      String? ledgerId;
-      String? stockMovementId;
-      if (input.ownershipMode == FineSilverOwnershipMode.outrightPurchase) {
-        if (calc.acceptedValuePaise > 0) {
-          ledgerId = _uuid.v4();
-          await txn.insert('ledger_entries', {
-            'id': ledgerId,
-            'business_id': businessId,
-            'customer_id': input.customerId,
-            'entry_date': input.depositDate.toUtc().toIso8601String(),
-            'entry_type': 'fine_silver_settlement',
-            'debit_paise': 0,
-            'credit_paise': calc.acceptedValuePaise,
-            'source_type': 'fine_silver_purchase',
-            'source_id': depositId,
-            'description': 'Outright silver purchase $depositNumber',
-            'created_at': now,
-            'created_by': actorProfileId,
-            'sync_status': 'pending',
-          });
+      int? agreedRateE4 = input.agreedRateE4PerG;
+      String? lockNumber;
+      if (input.rateLockId != null) {
+        final lockRows = await txn.query(
+          'rate_locks',
+          where: 'business_id = ? AND id = ?',
+          whereArgs: [input.businessId, input.rateLockId],
+          limit: 1,
+        );
+        if (lockRows.isEmpty) {
+          throw StateError('Rate lock not found in active business.');
         }
+        final lockRow = lockRows.first;
+        if (lockRow['customer_id'] != input.customerId) {
+          throw StateError('Rate lock belongs to a different customer.');
+        }
+        if (lockRow['status'] == RateLockStatus.cancelled.dbValue) {
+          throw StateError('Cannot use a cancelled rate lock.');
+        }
+        agreedRateE4 = lockRow['locked_rate_e4_per_g'] as int;
+        lockNumber = lockRow['lock_number'] as String?;
+      }
 
-        if (input.addPurchasedToBusinessStock) {
-          final stockItemId = _uuid.v4();
-          await txn.insert('stock_items', {
-            'id': stockItemId,
-            'business_id': businessId,
-            'stock_bucket': StockBucket.rawSilver.dbValue,
-            'item_code': 'PUR-$depositNumber',
-            'item_name': 'Purchased Silver ($depositNumber)',
-            'default_touch_x100': appliedTouch,
-            'is_active': 1,
-            'created_at': now,
-            'updated_at': now,
-            'created_by': actorProfileId,
-            'row_version': 1,
-            'sync_status': 'pending',
-          });
-          stockMovementId = await insertStockMovementInTransaction(
-            txn,
-            businessId: businessId,
-            stockItemId: stockItemId,
-            stockBucket: StockBucket.rawSilver,
-            movementType: StockMovementType.stockReceived,
-            quantityDelta: 1,
-            grossWeightDeltaMg: input.grossWeightMg,
-            touchX100: appliedTouch,
-            fineWeightDeltaMg: calc.acceptedFineWeightMg,
-            sourceType: 'fine_silver_purchase',
-            sourceId: depositId,
-            reason: 'Outright purchase $depositNumber',
-            actorRole: BusinessRole.owner,
-            actorProfileId: actorProfileId,
-            deviceId: deviceId,
-            uuid: _uuid,
+      final effectiveTouch = input.verifiedTouchScaled ?? input.touchScaled;
+      final fineWeightMg = SilverCalculator.calculateFineWeight(
+        grossWeight: Weight.fromMilligrams(input.grossWeightMg),
+        touch: Touch.fromScaled(effectiveTouch),
+        policy: rounding,
+      ).milligrams;
+
+      int grossValuePaise = 0;
+      int acceptedValuePaise = 0;
+      int deductionPaise = 0;
+
+      if (agreedRateE4 != null && agreedRateE4 > 0) {
+        grossValuePaise = SilverCalculator.calculateFineValue(
+          fineWeight: Weight.fromMilligrams(fineWeightMg),
+          ratePerGram: RatePerGram.fromE4(agreedRateE4),
+          policy: rounding,
+        ).paise;
+        acceptedValuePaise = SilverCalculator.applyDeduction(
+          grossValue: Money.fromPaise(grossValuePaise),
+          deduction: PercentageBps.fromBps(input.deductionBps),
+          policy: rounding,
+        ).paise;
+        deductionPaise = grossValuePaise - acceptedValuePaise;
+      }
+
+      if (input.directAcceptedValuePaise != null) {
+        acceptedValuePaise = input.directAcceptedValuePaise!;
+        if (grossValuePaise > 0) {
+          deductionPaise = (grossValuePaise - acceptedValuePaise).clamp(
+            0,
+            grossValuePaise,
           );
         }
       }
 
-      final depositPayload = <String, Object?>{
-        'id': depositId,
-        'business_id': businessId,
-        'deposit_number': depositNumber,
-        'customer_id': input.customerId,
-        'deposit_date': input.depositDate.toUtc().toIso8601String(),
-        'ownership_mode': input.ownershipMode.dbValue,
-        'gross_weight_mg': input.grossWeightMg,
-        'declared_touch_x100': input.declaredTouchX100,
-        'tested_touch_x100': input.testedTouchX100,
-        'applied_touch_x100': appliedTouch,
-        'applied_touch_basis': basis.dbValue,
-        'touch_verification_status': verificationStatus,
-        'override_reason': Validators.nullIfBlank(input.overrideReason),
-        'fine_weight_mg': calc.fineWeightMg,
-        'rate_lock_id': lockId,
-        'applied_rate_micro_inr_per_g': input.appliedRateMicroInrPerG,
-        'rate_source': input.rateSource.trim().isEmpty
-            ? 'Manual'
-            : input.rateSource.trim(),
-        'rate_effective_at': input.rateEffectiveAt.toUtc().toIso8601String(),
-        'valuation_mode': input.valuationMode.dbValue,
-        'deduction_basis': input.deductionBasis.dbValue,
-        'deduction_pct_x10000': input.deductionPctX10000,
-        'gross_fine_value_paise': calc.grossFineValuePaise,
-        'deduction_amount_paise': calc.deductionAmountPaise,
-        'accepted_fine_weight_mg': calc.acceptedFineWeightMg,
-        'accepted_value_paise': calc.acceptedValuePaise,
-        'ledger_entry_id': ledgerId,
-        'stock_movement_id': stockMovementId,
-        'status':
-            input.ownershipMode == FineSilverOwnershipMode.outrightPurchase
-            ? FineSilverLotStatus.fullyUsed.dbValue
-            : FineSilverLotStatus.available.dbValue,
-        'notes': Validators.nullIfBlank(input.notes),
-        'created_at': now,
-        'updated_at': now,
-        'created_by': actorProfileId,
-        'updated_by': actorProfileId,
-        'row_version': 1,
-        'sync_status': 'pending',
-      };
-      await txn.insert('fine_silver_deposits', depositPayload);
+      final receiptNumber = await _documentNumbers.nextNumber(
+        txn,
+        businessId: input.businessId,
+        docType: 'fine_receipt',
+        prefix: prefix,
+      );
 
-      // Record opening deposit entry on the append-only metal ledger.
-      final movId = _uuid.v4();
-      await txn.insert('fine_silver_movements', {
-        'id': movId,
-        'business_id': businessId,
+      final depositId = _idGenerator.newId();
+      final idempotencyKey = _idGenerator.newId();
+      final deposit = FineSilverDeposit(
+        id: depositId,
+        businessId: input.businessId,
+        customerId: input.customerId,
+        customerName: custRows.first['business_name'] as String?,
+        receiptNumber: receiptNumber,
+        receivedAt: receivedAt,
+        holdingType: input.holdingType,
+        grossWeightMg: input.grossWeightMg,
+        touchScaled: input.touchScaled,
+        assayNote: _nullIfEmpty(input.assayNote),
+        verifiedTouchScaled: input.verifiedTouchScaled,
+        fineWeightMg: fineWeightMg,
+        rateLockId: input.rateLockId,
+        rateLockNumber: lockNumber,
+        agreedRateE4PerG: agreedRateE4,
+        deductionBps: input.deductionBps,
+        deductionPaise: deductionPaise,
+        grossFineValuePaise: grossValuePaise,
+        acceptedValuePaise: acceptedValuePaise,
+        remainingFineWeightMg: fineWeightMg,
+        remainingValuePaise: acceptedValuePaise,
+        manualOverrideReason: _nullIfEmpty(input.manualOverrideReason),
+        notes: _nullIfEmpty(input.notes),
+        status: FineSilverLotStatus.active,
+        idempotencyKey: idempotencyKey,
+        createdAt: now,
+        updatedAt: now,
+        createdBy: actorProfileId,
+        updatedBy: actorProfileId,
+      );
+
+      await txn.insert('fine_silver_deposits', deposit.toMap());
+
+      final movementId = _idGenerator.newId();
+      final movement = {
+        'id': movementId,
+        'business_id': input.businessId,
         'customer_id': input.customerId,
         'deposit_id': depositId,
-        'movement_date': input.depositDate.toUtc().toIso8601String(),
-        'movement_type': FineSilverMovementType.deposit.dbValue,
-        'gross_weight_delta_mg': input.grossWeightMg,
-        'fine_weight_delta_mg': calc.acceptedFineWeightMg,
+        'movement_date': receivedAt.substring(0, 10),
+        'movement_type': 'deposit',
+        'fine_weight_delta_mg': fineWeightMg,
+        'value_delta_paise': acceptedValuePaise,
         'source_type': 'fine_silver_deposit',
         'source_id': depositId,
-        'reason': input.ownershipMode == FineSilverOwnershipMode.customerOwned
-            ? 'Customer-owned metal deposited'
-            : 'Outright purchase recorded',
-        'created_at': now,
+        'reversal_of_id': null,
+        'notes': 'Deposit $receiptNumber',
+        'idempotency_key': _idGenerator.newId(),
         'created_by': actorProfileId,
-        'sync_status': 'pending',
-      });
+        'created_at': now,
+        'sync_status': SyncStatus.pending.dbValue,
+      };
+      await txn.insert('fine_silver_movements', movement);
 
-      await enqueueOutboxEvent(
+      final deviceCode = await _getDeviceCode(txn);
+      await _mutationRecorder.enqueueOutbox(
         txn,
-        businessId: businessId,
+        businessId: input.businessId,
         entityType: 'fine_silver_deposits',
         entityId: depositId,
         operation: 'insert',
-        payload: depositPayload,
-        uuid: _uuid,
+        payload: deposit.toMap(),
+        idempotencyKey: idempotencyKey,
       );
-      await insertAuditLog(
+      await _mutationRecorder.enqueueOutbox(
         txn,
-        uuid: _uuid,
-        businessId: businessId,
+        businessId: input.businessId,
+        entityType: 'fine_silver_movements',
+        entityId: movementId,
+        operation: 'insert',
+        payload: movement,
+        idempotencyKey: movement['idempotency_key']! as String,
+      );
+      await _mutationRecorder.writeAuditLog(
+        txn,
+        businessId: input.businessId,
         actorProfileId: actorProfileId,
-        deviceId: deviceId,
-        action: 'fine_silver.deposited',
+        action: input.directAcceptedValuePaise != null
+            ? 'fine_silver_value_override'
+            : 'fine_silver_deposit_recorded',
         entityType: 'fine_silver_deposits',
         entityId: depositId,
-        after: {
-          'deposit_number': depositNumber,
-          'ownership_mode': input.ownershipMode.dbValue,
-          'fine_weight_mg': calc.fineWeightMg,
-          'accepted_value_paise': calc.acceptedValuePaise,
-        },
-        reason: input.overrideReason,
+        after: deposit.toMap(),
+        reason: deposit.manualOverrideReason,
+        deviceCode: deviceCode,
       );
-    });
 
-    return (await getDepositById(
-      businessId: businessId,
-      depositId: depositId,
-    ))!;
+      return deposit;
+    });
   }
 
-  @override
-  Future<FineSilverDepositLot> recordLotUsage({
+  /// Partially or fully allocates a fine-silver deposit lot against an order.
+  ///
+  /// Preserves the original deposit lot's touch and locked rate. Never touches
+  /// cash `ledger_entries` or shop-owned `stock_movements`.
+  Future<void> allocateToOrder(
+    AllocateFineSilverInput input, {
+    String? actorProfileId,
+  }) async {
+    if (input.consumedFineWeightMg <= 0) {
+      throw ArgumentError('Consumed fine weight must be greater than zero.');
+    }
+
+    final now = _clock.nowIsoUtc();
+    return _database.transaction((txn) async {
+      final depRows = await txn.query(
+        'fine_silver_deposits',
+        where: 'business_id = ? AND id = ?',
+        whereArgs: [input.businessId, input.depositId],
+        limit: 1,
+      );
+      if (depRows.isEmpty) {
+        throw StateError(
+          'Fine silver deposit lot not found in active business.',
+        );
+      }
+      final dep = depRows.first;
+      if (dep['status'] == FineSilverLotStatus.cancelled.dbValue) {
+        throw StateError('Cannot allocate from a cancelled deposit lot.');
+      }
+
+      if (input.orderId != null) {
+        final orderRows = await txn.query(
+          'orders',
+          where: 'business_id = ? AND id = ?',
+          whereArgs: [input.businessId, input.orderId],
+          limit: 1,
+        );
+        if (orderRows.isEmpty) {
+          throw StateError('Order not found in active business.');
+        }
+      }
+
+      final balRows = await txn.rawQuery(
+        '''
+        SELECT
+          COALESCE(SUM(fine_weight_delta_mg), 0) AS rem_wt,
+          COALESCE(SUM(value_delta_paise), 0) AS rem_val
+        FROM fine_silver_movements
+        WHERE business_id = ? AND deposit_id = ?
+      ''',
+        [input.businessId, input.depositId],
+      );
+      final remWt = balRows.first['rem_wt'] as int? ?? 0;
+      final remVal = balRows.first['rem_val'] as int? ?? 0;
+      if (input.consumedFineWeightMg > remWt) {
+        throw StateError(
+          'Cannot allocate ${input.consumedFineWeightMg} mg; only $remWt mg remains in this lot.',
+        );
+      }
+
+      final origFineWt = dep['fine_weight_mg'] as int? ?? 0;
+      final consumedValPaise = origFineWt == 0
+          ? 0
+          : input.consumedFineWeightMg == remWt
+          ? remVal
+          : (BigInt.from(remVal) *
+                    BigInt.from(input.consumedFineWeightMg) ~/
+                    BigInt.from(remWt))
+                .toInt();
+
+      final allocId = _idGenerator.newId();
+      final allocKey = _idGenerator.newId();
+      final allocMap = {
+        'id': allocId,
+        'business_id': input.businessId,
+        'deposit_id': input.depositId,
+        'order_id': input.orderId,
+        'invoice_id': null,
+        'consumed_fine_weight_mg': input.consumedFineWeightMg,
+        'consumed_value_paise': consumedValPaise,
+        'settlement_type': FineSilverSettlementType.metalAgainstOrder.dbValue,
+        'linked_payment_id': null,
+        'allocated_at': now,
+        'notes': _nullIfEmpty(input.notes),
+        'idempotency_key': allocKey,
+        'created_by': actorProfileId,
+        'sync_status': SyncStatus.pending.dbValue,
+      };
+      await txn.insert('fine_silver_allocations', allocMap);
+
+      final movId = _idGenerator.newId();
+      final movKey = _idGenerator.newId();
+      final movMap = <String, Object?>{
+        'id': movId,
+        'business_id': input.businessId,
+        'customer_id': dep['customer_id'],
+        'deposit_id': input.depositId,
+        'movement_date': now.substring(0, 10),
+        'movement_type': 'allocation',
+        'fine_weight_delta_mg': -input.consumedFineWeightMg,
+        'value_delta_paise': -consumedValPaise,
+        'source_type': 'fine_silver_allocation',
+        'source_id': allocId,
+        'reversal_of_id': null,
+        'notes': _nullIfEmpty(input.notes) ?? 'Allocated against order',
+        'idempotency_key': movKey,
+        'created_by': actorProfileId,
+        'created_at': now,
+        'sync_status': SyncStatus.pending.dbValue,
+      };
+      await txn.insert('fine_silver_movements', movMap);
+
+      final newStatus = (remWt - input.consumedFineWeightMg) == 0
+          ? FineSilverLotStatus.fullyUsed
+          : FineSilverLotStatus.partiallyUsed;
+      await txn.update(
+        'fine_silver_deposits',
+        {
+          'status': newStatus.dbValue,
+          'updated_at': now,
+          'updated_by': actorProfileId,
+          'sync_status': SyncStatus.pending.dbValue,
+          'version': (dep['version'] as int? ?? 1) + 1,
+        },
+        where: 'business_id = ? AND id = ?',
+        whereArgs: [input.businessId, input.depositId],
+      );
+
+      await _mutationRecorder.enqueueOutbox(
+        txn,
+        businessId: input.businessId,
+        entityType: 'fine_silver_allocations',
+        entityId: allocId,
+        operation: 'insert',
+        payload: allocMap,
+        idempotencyKey: allocKey,
+      );
+      await _mutationRecorder.enqueueOutbox(
+        txn,
+        businessId: input.businessId,
+        entityType: 'fine_silver_movements',
+        entityId: movId,
+        operation: 'insert',
+        payload: movMap,
+        idempotencyKey: movKey,
+      );
+      await _mutationRecorder.writeAuditLog(
+        txn,
+        businessId: input.businessId,
+        actorProfileId: actorProfileId,
+        action: 'fine_silver_allocated',
+        entityType: 'fine_silver_allocations',
+        entityId: allocId,
+        after: allocMap,
+        deviceCode: await _getDeviceCode(txn),
+      );
+    });
+  }
+
+  /// Explicit cash settlement of a fine-silver lot (`LED-08`).
+  ///
+  /// Only when the user explicitly settles does this atomically create a
+  /// `payments` row (`method = 'metal_settlement'`), link
+  /// `fine_silver_allocations.linked_payment_id`, and post `'payment_credit'`
+  /// to `ledger_entries`.
+  Future<Payment> settleToCashAccount({
     required String businessId,
     required String depositId,
-    required FineSilverMovementType movementType,
-    required int fineWeightMg,
-    String? sourceType,
-    String? sourceId,
-    required String reason,
+    required int consumedFineWeightMg,
+    required int settlementAmountPaise,
     String? notes,
     String? actorProfileId,
-    String? deviceId,
   }) async {
-    if (fineWeightMg <= 0) {
-      throw ArgumentError('Fine weight must be greater than zero.');
+    if (consumedFineWeightMg <= 0 || settlementAmountPaise <= 0) {
+      throw ArgumentError(
+        'Settlement fine weight and amount must both be greater than zero.',
+      );
     }
-    if (reason.trim().isEmpty) {
-      throw ArgumentError('A reason is required for metal usage or release.');
-    }
-    final now = DateTime.now().toUtc().toIso8601String();
 
-    await _db.transaction((txn) async {
-      final lotRows = await txn.query(
+    final ledgerRepo = SqliteLedgerRepository(
+      database: _database,
+      idGenerator: _idGenerator,
+      clock: _clock,
+      mutationRecorder: _mutationRecorder,
+    );
+    final paymentRepo = SqlitePaymentRepository(
+      database: _database,
+      idGenerator: _idGenerator,
+      clock: _clock,
+      mutationRecorder: _mutationRecorder,
+      ledgerRepository: ledgerRepo,
+      documentNumbers: _documentNumbers,
+    );
+
+    final now = _clock.nowIsoUtc();
+    return _database.transaction((txn) async {
+      final depRows = await txn.query(
         'fine_silver_deposits',
         where: 'business_id = ? AND id = ?',
         whereArgs: [businessId, depositId],
         limit: 1,
       );
-      if (lotRows.isEmpty) {
-        throw ArgumentError('Deposit lot not found in active business.');
+      if (depRows.isEmpty) {
+        throw StateError('Fine silver lot not found in active business.');
       }
-      final lot = lotRows.first;
+      final dep = depRows.first;
       final balRows = await txn.rawQuery(
-        'SELECT COALESCE(SUM(fine_weight_delta_mg), 0) AS rem FROM fine_silver_movements WHERE business_id = ? AND deposit_id = ?',
+        '''
+        SELECT COALESCE(SUM(fine_weight_delta_mg), 0) AS rem_wt
+        FROM fine_silver_movements
+        WHERE business_id = ? AND deposit_id = ?
+      ''',
         [businessId, depositId],
       );
-      final remaining = (balRows.first['rem'] as int?) ?? 0;
-      if (fineWeightMg > remaining) {
-        throw StateError(
-          'Overuse blocked: only ${WeightMg(remaining).formatGrams(trimTrailingZeros: true)} fine silver remaining in ${lot['deposit_number']}.',
-        );
+      final remWt = balRows.first['rem_wt'] as int? ?? 0;
+      if (consumedFineWeightMg > remWt) {
+        throw StateError('Settlement weight exceeds remaining metal in lot.');
       }
 
-      await txn.insert('fine_silver_movements', {
-        'id': _uuid.v4(),
+      final payment = await paymentRepo.recordPaymentInTxn(
+        txn,
+        RecordPaymentInput(
+          businessId: businessId,
+          customerId: dep['customer_id']! as String,
+          paymentDate: now.substring(0, 10),
+          amountPaise: settlementAmountPaise,
+          method: PaymentMethod.metalSettlement,
+          referenceNo: dep['receipt_number'] as String?,
+          notes:
+              _nullIfEmpty(notes) ??
+              'Explicit metal settlement from ${dep['receipt_number']}',
+        ),
+        actorProfileId: actorProfileId,
+      );
+
+      final allocId = _idGenerator.newId();
+      final allocKey = _idGenerator.newId();
+      final allocMap = {
+        'id': allocId,
         'business_id': businessId,
-        'customer_id': lot['customer_id']! as String,
         'deposit_id': depositId,
-        'movement_date': now,
-        'movement_type': movementType.dbValue,
-        'gross_weight_delta_mg': 0,
-        'fine_weight_delta_mg': -fineWeightMg,
-        'source_type': sourceType ?? movementType.dbValue,
-        'source_id': sourceId ?? depositId,
-        'reason': reason.trim(),
-        'notes': Validators.nullIfBlank(notes),
-        'created_at': now,
+        'order_id': null,
+        'invoice_id': null,
+        'consumed_fine_weight_mg': consumedFineWeightMg,
+        'consumed_value_paise': settlementAmountPaise,
+        'settlement_type':
+            FineSilverSettlementType.explicitCashSettlement.dbValue,
+        'linked_payment_id': payment.id,
+        'allocated_at': now,
+        'notes': _nullIfEmpty(notes),
+        'idempotency_key': allocKey,
         'created_by': actorProfileId,
-        'sync_status': 'pending',
-      });
+        'sync_status': SyncStatus.pending.dbValue,
+      };
+      await txn.insert('fine_silver_allocations', allocMap);
 
-      final nextRemaining = remaining - fineWeightMg;
-      final FineSilverLotStatus nextStatus;
-      if (nextRemaining == 0) {
-        nextStatus = movementType == FineSilverMovementType.returnedToCustomer
-            ? FineSilverLotStatus.returned
-            : FineSilverLotStatus.fullyUsed;
-      } else {
-        nextStatus = FineSilverLotStatus.partiallyUsed;
-      }
+      final settleMovId = _idGenerator.newId();
+      final settleMovKey = _idGenerator.newId();
+      final settleMovMap = <String, Object?>{
+        'id': settleMovId,
+        'business_id': businessId,
+        'customer_id': dep['customer_id'],
+        'deposit_id': depositId,
+        'movement_date': now.substring(0, 10),
+        'movement_type': 'allocation',
+        'fine_weight_delta_mg': -consumedFineWeightMg,
+        'value_delta_paise': -settlementAmountPaise,
+        'source_type': 'metal_settlement',
+        'source_id': payment.id,
+        'reversal_of_id': null,
+        'notes': 'Settled to ${payment.paymentNumber}',
+        'idempotency_key': settleMovKey,
+        'created_by': actorProfileId,
+        'created_at': now,
+        'sync_status': SyncStatus.pending.dbValue,
+      };
+      await txn.insert('fine_silver_movements', settleMovMap);
 
+      final newStatus = (remWt - consumedFineWeightMg) == 0
+          ? FineSilverLotStatus.fullyUsed
+          : FineSilverLotStatus.partiallyUsed;
       await txn.update(
         'fine_silver_deposits',
         {
-          'status': nextStatus.dbValue,
+          'status': newStatus.dbValue,
           'updated_at': now,
           'updated_by': actorProfileId,
-          'sync_status': 'pending',
+          'sync_status': SyncStatus.pending.dbValue,
+          'version': (dep['version'] as int? ?? 1) + 1,
         },
         where: 'business_id = ? AND id = ?',
         whereArgs: [businessId, depositId],
       );
 
-      await insertAuditLog(
+      await _mutationRecorder.enqueueOutbox(
         txn,
-        uuid: _uuid,
+        businessId: businessId,
+        entityType: 'fine_silver_allocations',
+        entityId: allocId,
+        operation: 'insert',
+        payload: allocMap,
+        idempotencyKey: allocKey,
+      );
+      await _mutationRecorder.enqueueOutbox(
+        txn,
+        businessId: businessId,
+        entityType: 'fine_silver_movements',
+        entityId: settleMovId,
+        operation: 'insert',
+        payload: settleMovMap,
+        idempotencyKey: settleMovKey,
+      );
+      await _mutationRecorder.writeAuditLog(
+        txn,
         businessId: businessId,
         actorProfileId: actorProfileId,
-        deviceId: deviceId,
-        action: 'fine_silver.${movementType.dbValue}',
-        entityType: 'fine_silver_deposits',
-        entityId: depositId,
-        after: {
-          'fine_weight_mg': fineWeightMg,
-          'remaining_fine_mg': nextRemaining,
-        },
-        reason: reason.trim(),
+        action: 'fine_silver_cash_settlement',
+        entityType: 'fine_silver_allocations',
+        entityId: allocId,
+        after: allocMap,
+        reason: _nullIfEmpty(notes),
+        deviceCode: await _getDeviceCode(txn),
       );
+      return payment;
     });
+  }
 
-    return (await getDepositById(
-      businessId: businessId,
-      depositId: depositId,
-    ))!;
+  Future<String?> _getDeviceCode(dynamic txn) async {
+    final rows =
+        await txn.query(
+              'app_settings',
+              columns: ['value'],
+              where: 'key = ?',
+              whereArgs: [AppSettingsKeys.deviceSeriesCode],
+              limit: 1,
+            )
+            as List<Map<String, Object?>>;
+    if (rows.isEmpty) return null;
+    return rows.first['value'] as String?;
+  }
+
+  String? _nullIfEmpty(String? raw) {
+    final v = raw?.trim();
+    return (v == null || v.isEmpty) ? null : v;
   }
 }

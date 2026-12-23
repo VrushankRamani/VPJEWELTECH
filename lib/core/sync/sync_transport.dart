@@ -1,147 +1,207 @@
-import 'package:supabase_flutter/supabase_flutter.dart';
+import 'dart:convert';
 
-import 'sync_models.dart';
+/// Outcome returned by a [SyncTransport] for a single outbox mutation.
+enum SyncMutationOutcome { synced, duplicateIgnored, conflict, failed }
 
-/// Abstract cloud transport so automated tests can inject a deterministic mock
-/// without connecting to the internet or claiming real cloud testing.
-abstract interface class SyncTransport {
-  bool get isAvailable;
-
-  Future<SyncPushResult> pushOperation({
-    required OutboxEventRecord event,
-    required Map<String, Object?> payload,
+/// Typed representation of a row from the device-local `sync_outbox` table.
+class SyncOutboxItem {
+  const SyncOutboxItem({
+    required this.id,
+    required this.sequenceNo,
+    required this.businessId,
+    required this.entityType,
+    required this.entityId,
+    required this.operation,
+    required this.payloadJson,
+    required this.idempotencyKey,
+    required this.status,
+    required this.retryCount,
+    this.nextRetryAt,
+    this.lastError,
+    required this.createdAt,
+    this.syncedAt,
   });
 
-  Future<List<SyncPulledRecord>> pullChanges({
-    required String businessId,
-    required String entityType,
-    required String afterServerUpdatedAt,
-    required String afterEntityId,
-    int limit = 100,
+  final String id;
+  final int sequenceNo;
+  final String businessId;
+  final String entityType;
+  final String entityId;
+  final String operation;
+  final String payloadJson;
+  final String idempotencyKey;
+  final String status;
+  final int retryCount;
+  final String? nextRetryAt;
+  final String? lastError;
+  final String createdAt;
+  final String? syncedAt;
+
+  Map<String, Object?> get payload =>
+      (jsonDecode(payloadJson) as Map<String, dynamic>).cast<String, Object?>();
+
+  factory SyncOutboxItem.fromMap(Map<String, Object?> map) => SyncOutboxItem(
+    id: map['id']! as String,
+    sequenceNo: map['sequence_no'] as int? ?? 0,
+    businessId: map['business_id']! as String,
+    entityType: map['entity_type']! as String,
+    entityId: map['entity_id']! as String,
+    operation: map['operation']! as String,
+    payloadJson: map['payload_json']! as String,
+    idempotencyKey: map['idempotency_key']! as String,
+    status: map['status']! as String,
+    retryCount: map['retry_count'] as int? ?? 0,
+    nextRetryAt: map['next_retry_at'] as String?,
+    lastError: map['last_error'] as String?,
+    createdAt: map['created_at']! as String,
+    syncedAt: map['synced_at'] as String?,
+  );
+}
+
+/// Result of pushing a single [SyncOutboxItem] to the remote backend.
+class SyncPushResult {
+  const SyncPushResult._({
+    required this.outcome,
+    this.errorMessage,
+    this.conflictReason,
+    this.serverPayload,
   });
+
+  const SyncPushResult.synced() : this._(outcome: SyncMutationOutcome.synced);
+
+  const SyncPushResult.duplicateIgnored()
+    : this._(outcome: SyncMutationOutcome.duplicateIgnored);
+
+  const SyncPushResult.conflict({
+    required String reason,
+    required Map<String, Object?> serverPayload,
+  }) : this._(
+         outcome: SyncMutationOutcome.conflict,
+         conflictReason: reason,
+         serverPayload: serverPayload,
+       );
+
+  const SyncPushResult.failed(String message)
+    : this._(outcome: SyncMutationOutcome.failed, errorMessage: message);
+
+  final SyncMutationOutcome outcome;
+  final String? errorMessage;
+  final String? conflictReason;
+  final Map<String, Object?>? serverPayload;
 }
 
-/// Safe offline-only fallback transport when Supabase is not configured.
-final class NoopSyncTransport implements SyncTransport {
-  const NoopSyncTransport();
+/// A remote row fetched during the pull phase.
+class SyncPullRecord {
+  const SyncPullRecord({
+    required this.entityType,
+    required this.entityId,
+    required this.payload,
+    required this.serverUpdatedAt,
+  });
 
-  @override
-  bool get isAvailable => false;
-
-  @override
-  Future<SyncPushResult> pushOperation({
-    required OutboxEventRecord event,
-    required Map<String, Object?> payload,
-  }) async {
-    return const SyncPushResult(
-      outcome: 'failed',
-      errorKind: SyncErrorKind.temporary,
-      errorMessage: 'Cloud sync is not configured (Local-Only Mode).',
-    );
-  }
-
-  @override
-  Future<List<SyncPulledRecord>> pullChanges({
-    required String businessId,
-    required String entityType,
-    required String afterServerUpdatedAt,
-    required String afterEntityId,
-    int limit = 100,
-  }) async => const [];
+  final String entityType;
+  final String entityId;
+  final Map<String, Object?> payload;
+  final String serverUpdatedAt;
 }
 
-/// Production Supabase RPC transport calling `apply_sync_operation` &
-/// `pull_sync_changes` (enforced server-side by RLS + idempotency table).
-final class SupabaseSyncTransport implements SyncTransport {
-  SupabaseSyncTransport(this._client);
-  final SupabaseClient _client;
+/// Typed representation of a row from `sync_conflicts`.
+class SyncConflictRecord {
+  const SyncConflictRecord({
+    required this.id,
+    required this.businessId,
+    required this.entityType,
+    required this.entityId,
+    required this.localPayloadJson,
+    required this.serverPayloadJson,
+    required this.conflictReason,
+    required this.status,
+    this.resolvedBy,
+    this.resolvedAt,
+    this.resolutionNotes,
+    required this.createdAt,
+  });
 
-  @override
-  bool get isAvailable => _client.auth.currentUser != null;
+  final String id;
+  final String businessId;
+  final String entityType;
+  final String entityId;
+  final String localPayloadJson;
+  final String serverPayloadJson;
+  final String conflictReason;
+  final String status;
+  final String? resolvedBy;
+  final String? resolvedAt;
+  final String? resolutionNotes;
+  final String createdAt;
 
-  @override
-  Future<SyncPushResult> pushOperation({
-    required OutboxEventRecord event,
-    required Map<String, Object?> payload,
-  }) async {
-    try {
-      final raw = await _client.rpc(
-        'apply_sync_operation',
-        params: {
-          'p_idempotency_key': event.idempotencyKey,
-          'p_business_id': event.businessId,
-          'p_entity_type': event.entityType,
-          'p_entity_id': event.entityId,
-          'p_operation': event.operation,
-          'p_payload': payload,
-          'p_base_row_version': event.baseRowVersion,
-        },
-      );
-      final map = Map<String, Object?>.from(raw as Map);
-      final status = map['status'] as String? ?? 'failed';
-      if (status == 'conflict') {
-        final remote = map['remote_payload'];
-        return SyncPushResult(
-          outcome: 'conflict',
-          conflictReason:
-              map['conflict_reason'] as String? ?? 'Version conflict detected.',
-          remotePayload: remote is Map
-              ? Map<String, Object?>.from(remote)
-              : null,
-          serverUpdatedAt: map['server_updated_at'] as String?,
-          errorKind: SyncErrorKind.conflict,
-        );
-      }
-      return SyncPushResult(
-        outcome: status,
-        serverUpdatedAt: map['server_updated_at'] as String?,
-      );
-    } on PostgrestException catch (e) {
-      final isAuthOrValidation =
-          e.code == '42501' || e.code == '22P02' || e.code == '23503';
-      return SyncPushResult(
-        outcome: 'failed',
-        errorKind: isAuthOrValidation
-            ? SyncErrorKind.permanent
-            : SyncErrorKind.temporary,
-        errorMessage: e.message,
-      );
-    } catch (e) {
-      return SyncPushResult(
-        outcome: 'failed',
-        errorKind: SyncErrorKind.temporary,
-        errorMessage: 'Network or server temporarily unavailable: $e',
-      );
-    }
-  }
+  bool get isOpen => status == 'open';
 
-  @override
-  Future<List<SyncPulledRecord>> pullChanges({
+  Map<String, Object?> get localPayload =>
+      (jsonDecode(localPayloadJson) as Map<String, dynamic>)
+          .cast<String, Object?>();
+
+  Map<String, Object?> get serverPayload =>
+      (jsonDecode(serverPayloadJson) as Map<String, dynamic>)
+          .cast<String, Object?>();
+
+  factory SyncConflictRecord.fromMap(Map<String, Object?> map) =>
+      SyncConflictRecord(
+        id: map['id']! as String,
+        businessId: map['business_id']! as String,
+        entityType: map['entity_type']! as String,
+        entityId: map['entity_id']! as String,
+        localPayloadJson: map['local_payload_json']! as String,
+        serverPayloadJson: map['server_payload_json']! as String,
+        conflictReason: map['conflict_reason']! as String,
+        status: map['status']! as String,
+        resolvedBy: map['resolved_by'] as String?,
+        resolvedAt: map['resolved_at'] as String?,
+        resolutionNotes: map['resolution_notes'] as String?,
+        createdAt: map['created_at']! as String,
+      );
+}
+
+/// Summary returned after a single sync cycle.
+class SyncRunReport {
+  const SyncRunReport({
+    required this.probed,
+    this.pushedCount = 0,
+    this.duplicateCount = 0,
+    this.pulledCount = 0,
+    this.conflictCount = 0,
+    this.failedCount = 0,
+    this.errorMessage,
+    required this.completedAt,
+  });
+
+  final bool probed;
+  final int pushedCount;
+  final int duplicateCount;
+  final int pulledCount;
+  final int conflictCount;
+  final int failedCount;
+  final String? errorMessage;
+  final String completedAt;
+
+  bool get hasErrors => !probed || failedCount > 0 || errorMessage != null;
+}
+
+/// Abstract transport used by [SyncEngine] so cloud sync stays testable
+/// without a live Supabase server.
+abstract class SyncTransport {
+  /// Executes a real lightweight backend health probe. Never rely on
+  /// `connectivity_plus` alone (`OFF-05`).
+  Future<bool> probeBackend();
+
+  /// Pushes a single outbox mutation with its `idempotencyKey`.
+  Future<SyncPushResult> pushMutation(SyncOutboxItem item);
+
+  /// Pulls records for [businessId] and [entityType] updated strictly after
+  /// [sinceIso] (or all records when [sinceIso] is null).
+  Future<List<SyncPullRecord>> pullChanges({
     required String businessId,
     required String entityType,
-    required String afterServerUpdatedAt,
-    required String afterEntityId,
-    int limit = 100,
-  }) async {
-    final rows = await _client.rpc(
-      'pull_sync_changes',
-      params: {
-        'p_business_id': businessId,
-        'p_entity_type': entityType,
-        'p_after_ts': afterServerUpdatedAt,
-        'p_after_id': afterEntityId,
-        'p_limit': limit,
-      },
-    );
-    final list = rows as List<dynamic>;
-    return list.map((item) {
-      final m = Map<String, Object?>.from(item as Map);
-      return SyncPulledRecord(
-        entityId: m['entity_id']! as String,
-        payload: Map<String, Object?>.from(m['payload_json']! as Map),
-        rowVersion: (m['row_version'] as int?) ?? 1,
-        serverUpdatedAt: m['server_updated_at']! as String,
-      );
-    }).toList();
-  }
+    String? sinceIso,
+  });
 }

@@ -1,47 +1,69 @@
-# Supabase Project Setup Guide — VP Silver Wholesale
+# Optional Supabase Cloud Sync Setup (Phase 7)
 
-> **Security Rule:** NEVER paste your `service_role` key into Flutter code, `.env` files committed to Git, or client builds. Only use the **Project URL** and the **publishable / `anon` key**.
+This project is **offline-first**: local SQLite is the primary source of truth. Supabase cloud sync is completely **optional** and can be left unconfigured for local owner mode, offline shops, or college demos.
+
+> **Important:** Cloud sync is **not** a substitute for local backup. Free-tier Supabase projects can pause after inactivity and do not guarantee commercial backup retention. Always keep regular local backups (Phase 8).
 
 ---
 
-## 1. Create a Free Supabase Project
-1. Go to https://supabase.com and sign in.
-2. Create a new organization & project (free tier is fine for college/MVP testing).
-3. Wait for PostgreSQL provisioning to complete.
+## 1. Create a Free-Tier Supabase Project
 
-## 2. Apply the Versioned SQL Migrations
-Open **SQL Editor** in the Supabase Dashboard (or use the Supabase CLI) and run these files in exact order:
-1. `supabase/migrations/202612220001_phase7_schema.sql`
-2. `supabase/migrations/202612220002_phase7_rls_and_rpcs.sql`
+1. Sign in at [https://supabase.com](https://supabase.com) and create a new project on the **Free** plan.
+2. Open **Project Settings → API** and copy only:
+   - **Project URL** (`https://<project-ref>.supabase.co`)
+   - **`anon` public key**
+3. **NEVER** copy or embed the `service_role` key in Flutter code, `--dart-define`, or Git commits.
 
-Confirm **every** business-owned table shows **RLS enabled** under **Table Editor / Policies**.
+---
 
-## 3. Configure Authentication
-1. Go to **Authentication → Providers → Email**.
-2. Enable Email/Password sign-in.
-3. For quick local testing, optionally disable email confirmation in **dev projects only** (re-enable before production!).
-4. Under **Authentication → URL Configuration**, add your redirect URLs if testing password reset deep links.
+## 2. Apply the SQL Schema & RLS Policies
 
-## 4. Run the Flutter App with Build-Time Credentials
-Copy `.env.example` to your local untracked setup (do NOT commit real keys), then run with `--dart-define`:
+Run `supabase/migrations/0001_initial_schema.sql` using either:
 
-### Windows Desktop
-```powershell
-flutter run -d windows `
-  --dart-define=SUPABASE_URL=https://YOUR-PROJECT.supabase.co `
-  --dart-define=SUPABASE_ANON_KEY=YOUR_PUBLIC_ANON_KEY
+- **Supabase SQL Editor:** Paste the file contents and execute once.
+- **Supabase CLI:**
+  ```bash
+  supabase link --project-ref <project-ref>
+  supabase db push
+  ```
+
+Optional: verify Row Level Security tenant isolation by running `supabase/tests/rls_isolation_test.sql` in the SQL Editor (inside a transaction that rolls back cleanly).
+
+### What Is Synced vs Device-Local
+
+- **Synced / Cloud tables:** `businesses`, `profiles`, `business_members`, `business_settings`, `audit_logs`, `sync_conflicts`, `customers`, `suppliers`, `product_categories`, `products`, `orders`, `order_items`, `production_batches`, `production_inputs`, `production_outputs`, `stock_movements`, `packing_records`, `silver_rates`, `rate_rules`, `rate_locks`, `fine_silver_deposits`, `fine_silver_allocations`, `fine_silver_movements`, `invoices`, `invoice_items`, `payments`, `payment_allocations`, `ledger_entries`, `returns`, `return_items`, `credit_notes`.
+- **Device-local ONLY (never synced):** `app_settings` (including `device_series_code`, `active_business_id`, `local_owner_profile_id`), `sync_outbox`, `document_sequences`, and `sync_cursors`.
+
+---
+
+## 3. Run / Build with `--dart-define`
+
+Pass credentials only at build/run time. Do not commit `.env` files or keys.
+
+### Local Mode (No Cloud Needed)
+```bash
+flutter run
+flutter build apk --debug
+```
+Without `SUPABASE_URL` and `SUPABASE_ANON_KEY`, the app runs cleanly in **Local Mode (Supabase not configured)**.
+
+### Cloud Sync Enabled
+```bash
+flutter run \
+  --dart-define=SUPABASE_URL=https://<project-ref>.supabase.co \
+  --dart-define=SUPABASE_ANON_KEY=<your-public-anon-key>
+
+flutter build apk --debug \
+  --dart-define=SUPABASE_URL=https://<project-ref>.supabase.co \
+  --dart-define=SUPABASE_ANON_KEY=<your-public-anon-key>
 ```
 
-### Android
-```powershell
-flutter run -d android `
-  --dart-define=SUPABASE_URL=https://YOUR-PROJECT.supabase.co `
-  --dart-define=SUPABASE_ANON_KEY=YOUR_PUBLIC_ANON_KEY
-```
+---
 
-### Local-Only Mode (No Cloud Needed)
-Simply run `flutter run` without `--dart-define`. The app detects missing Supabase config and stays fully functional offline using local SQLite.
+## 4. Free-Tier Limitations & Behavior
 
-## 5. Free-Tier Limitations & Backup Warning
-- Supabase free projects may **pause after inactivity** and have database size / egress quotas.
-- Cloud sync is **NOT a guaranteed backup service**. Always keep verified local backups using **Settings → Local Backup & Restore**.
+- **Project pausing:** Supabase free-tier projects pause automatically after ~7 days of inactivity. While paused, the app's backend health probe fails gracefully, keeps local SQLite fully usable (`OFF-05`), and queues mutations with exponential backoff until the project resumes.
+- **No silent overwrites:** Mutable master records (`customers`, `products`, `product_categories`, draft `orders`, `business_settings`) compare `version` numbers. If local has pending edits and the server diverged, a row is saved to `sync_conflicts` for manual review (`/settings/sync-conflicts`).
+- **Idempotency:** Every pushed mutation carries a unique `idempotency_key` tracked server-side in `processed_idempotency_keys`, preventing duplicate invoices, payments, stock movements, or ledger entries on retry (`OFF-06`).
+- **Offline invoice numbers:** Give each device its own `device_series_code` (e.g., `D1`, `D2`) in Settings so offline invoice prefixes never collide (`BILL-08`).
+- **Local-to-cloud profile linking:** When signing in to Supabase after creating local-only records, local profile IDs (`is_local_only = 1`) are **never** silently mutated. Use the Settings → Cloud Account & Sync screen to bootstrap or explicitly link your business via the `bootstrap_business` RPC (creating an audited link entry).

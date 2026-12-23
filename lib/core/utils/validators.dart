@@ -1,79 +1,147 @@
-/// Pure validation and normalization helpers shared across Phase 2 features.
-abstract final class Validators {
-  /// Normalizes a phone number for duplicate detection by stripping spaces,
-  /// dashes, parentheses, and separators while keeping digits.
-  /// Supports both Indian and international numbers (does not restrict to 10 digits).
-  static String normalizePhone(String raw) {
-    return raw.replaceAll(RegExp(r'[^0-9]'), '');
-  }
+import 'package:decimal/decimal.dart';
 
-  /// Validates that a phone number contains a sensible number of digits (7..15).
-  static String? validatePhone(String? raw, {bool required = true}) {
-    final trimmed = raw?.trim() ?? '';
-    if (trimmed.isEmpty) {
-      return required ? 'Mobile number is required.' : null;
-    }
-    if (!RegExp(r'^[0-9+\-\s()]+$').hasMatch(trimmed)) {
-      return 'Use digits, +, spaces, hyphens, or parentheses only.';
-    }
-    final digits = normalizePhone(trimmed);
-    if (digits.length < 7 || digits.length > 15) {
-      return 'Enter between 7 and 15 digits.';
-    }
-    return null;
-  }
+/// Reusable input validators for forms and business data.
+///
+/// Uses [Decimal.tryParse] for numeric validation (no floating-point math).
+class AppValidators {
+  AppValidators._();
 
-  /// Normalizes GSTIN for duplicate checking (trimmed uppercase).
-  static String? normalizeGstin(String? raw) {
-    final trimmed = raw?.trim().toUpperCase() ?? '';
-    return trimmed.isEmpty ? null : trimmed;
-  }
+  static final RegExp _gstinPattern = RegExp(
+    r'^[0-9]{2}[A-Z]{5}[0-9]{4}[A-Z]{1}[1-9A-Z]{1}Z[0-9A-Z]{1}$',
+  );
 
-  /// Validates optional Indian 15-character GSTIN format where provided.
-  static String? validateGstin(String? raw) {
-    final normalized = normalizeGstin(raw);
-    if (normalized == null) return null;
-    final gstinPattern = RegExp(
-      r'^[0-9]{2}[A-Z]{5}[0-9]{4}[A-Z][1-9A-Z]Z[0-9A-Z]$',
-    );
-    if (!gstinPattern.hasMatch(normalized)) {
-      return 'Enter a valid 15-character GSTIN (e.g. 27ABCDE1234F1Z5).';
+  static final RegExp _emailPattern = RegExp(r'^[^@\s]+@[^@\s]+\.[^@\s]+$');
+
+  static final RegExp _pinCodePattern = RegExp(r'^[1-9][0-9]{5}$');
+
+  static final RegExp _phonePattern = RegExp(r'^[0-9+\-\s()]{7,18}$');
+
+  static String? requiredText(
+    String? value, {
+    String fieldName = 'This field',
+  }) {
+    if (value == null || value.trim().isEmpty) {
+      return '$fieldName is required.';
     }
     return null;
   }
 
-  /// Validates optional email format.
-  static String? validateEmail(String? raw) {
-    final trimmed = raw?.trim() ?? '';
+  static String? optionalGstin(String? value) {
+    final trimmed = value?.trim().toUpperCase() ?? '';
     if (trimmed.isEmpty) return null;
-    if (!RegExp(r'^[^@\s]+@[^@\s]+\.[^@\s]+$').hasMatch(trimmed)) {
+    if (!_gstinPattern.hasMatch(trimmed)) {
+      return 'Enter a valid 15-character GSTIN.';
+    }
+    return null;
+  }
+
+  static String? optionalEmail(String? value) {
+    final trimmed = value?.trim() ?? '';
+    if (trimmed.isEmpty) return null;
+    if (!_emailPattern.hasMatch(trimmed)) {
       return 'Enter a valid email address.';
     }
     return null;
   }
 
-  /// Validates optional PIN/postal code (4..10 alphanumeric/space/hyphen).
-  static String? validatePinCode(String? raw) {
-    final trimmed = raw?.trim() ?? '';
+  static String? optionalPhone(String? value) {
+    final trimmed = value?.trim() ?? '';
     if (trimmed.isEmpty) return null;
-    if (!RegExp(r'^[A-Za-z0-9\s-]{4,10}$').hasMatch(trimmed)) {
-      return 'Enter a valid PIN / postal code.';
+    final digitsOnly = trimmed.replaceAll(RegExp(r'\D'), '');
+    if (!_phonePattern.hasMatch(trimmed) ||
+        digitsOnly.length < 7 ||
+        digitsOnly.length > 15) {
+      return 'Enter a valid phone number (7–15 digits).';
     }
     return null;
   }
 
-  /// Normalizes SKU for per-business uniqueness checks while preserving display value.
-  static String normalizeSku(String raw) {
-    return raw.trim().toUpperCase().replaceAll(RegExp(r'\s+'), ' ');
+  static String? optionalPinCode(String? value) {
+    final trimmed = value?.trim() ?? '';
+    if (trimmed.isEmpty) return null;
+    if (!_pinCodePattern.hasMatch(trimmed)) {
+      return 'Enter a valid 6-digit PIN code.';
+    }
+    return null;
   }
 
-  /// Normalizes category names for case-insensitive uniqueness per business.
-  static String normalizeNameKey(String raw) {
-    return raw.trim().toLowerCase().replaceAll(RegExp(r'\s+'), ' ');
+  static String? nonNegativePercent(String? value) {
+    final trimmed = value?.trim() ?? '';
+    if (trimmed.isEmpty) return null;
+    final parsed = Decimal.tryParse(trimmed);
+    if (parsed == null ||
+        parsed < Decimal.zero ||
+        parsed > Decimal.fromInt(100)) {
+      return 'Enter a percentage between 0 and 100.';
+    }
+    return null;
   }
 
-  static String? nullIfBlank(String? value) {
-    final trimmed = value?.trim();
-    return (trimmed == null || trimmed.isEmpty) ? null : trimmed;
+  /// Validates silver touch/purity out of 1000 (`> 0` and `<= 1000`).
+  static String? optionalTouchPerThousand(String? value) {
+    final trimmed = value?.trim() ?? '';
+    if (trimmed.isEmpty) return null;
+    final parsed = Decimal.tryParse(trimmed);
+    if (parsed == null ||
+        parsed <= Decimal.zero ||
+        parsed > Decimal.fromInt(1000)) {
+      return 'Enter a touch value between 0.01 and 1000.';
+    }
+    return null;
+  }
+
+  static String? optionalNonNegativeAmount(
+    String? value, {
+    String fieldName = 'Value',
+  }) {
+    final trimmed = value?.trim() ?? '';
+    if (trimmed.isEmpty) return null;
+    final parsed = Decimal.tryParse(trimmed);
+    if (parsed == null || parsed < Decimal.zero) {
+      return '$fieldName must be 0 or greater.';
+    }
+    return null;
+  }
+
+  static String? optionalSignedAmount(
+    String? value, {
+    String fieldName = 'Amount',
+  }) {
+    final trimmed = value?.trim() ?? '';
+    if (trimmed.isEmpty) return null;
+    final parsed = Decimal.tryParse(trimmed);
+    if (parsed == null) {
+      return 'Enter a valid number for $fieldName.';
+    }
+    return null;
+  }
+
+  static String? positiveInt(String? value, {String fieldName = 'Value'}) {
+    final trimmed = value?.trim() ?? '';
+    if (trimmed.isEmpty) return '$fieldName is required.';
+    final parsed = int.tryParse(trimmed);
+    if (parsed == null || parsed <= 0) {
+      return '$fieldName must be a positive whole number.';
+    }
+    return null;
+  }
+
+  static String? nonNegativeInt(String? value, {String fieldName = 'Value'}) {
+    final trimmed = value?.trim() ?? '';
+    if (trimmed.isEmpty) return '$fieldName is required.';
+    final parsed = int.tryParse(trimmed);
+    if (parsed == null || parsed < 0) {
+      return '$fieldName must be 0 or greater.';
+    }
+    return null;
+  }
+
+  static String? deviceSeriesCode(String? value) {
+    final trimmed = value?.trim().toUpperCase() ?? '';
+    if (trimmed.isEmpty) return 'Device code is required.';
+    if (!RegExp(r'^[A-Z0-9]{1,6}$').hasMatch(trimmed)) {
+      return 'Use 1–6 uppercase letters or digits (e.g., D1, WIN1).';
+    }
+    return null;
   }
 }

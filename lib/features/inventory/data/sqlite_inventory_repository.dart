@@ -1,446 +1,403 @@
-import 'package:sqflite_common/sqlite_api.dart';
-import 'package:uuid/uuid.dart';
+import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
-import '../../../core/database/repositories/sqlite_audit_repository.dart';
-import '../../../core/security/roles.dart';
-import '../../../core/sync/sync_outbox_helper.dart';
-import '../../../core/utils/validators.dart';
-import '../../../shared/models/precision_values.dart';
-import '../domain/inventory_models.dart';
-import '../domain/inventory_repository.dart';
+import '../../../core/database/app_database.dart';
+import '../../../core/database/app_settings_keys.dart';
+import '../../../core/database/local_mutation_recorder.dart';
+import '../../../core/services/app_clock.dart';
+import '../../../core/services/id_generator.dart';
+import '../../../core/utils/precision.dart';
+import '../../../shared/models/business_enums.dart';
+import '../../../shared/models/stock_movement.dart';
 
-/// Shared transactional helper to calculate fine silver weight in milligrams.
-int calculateFineWeightMg({
-  required int grossWeightMg,
-  required int? touchX100,
-  RoundingMode rounding = RoundingMode.halfUp,
-}) {
-  if (touchX100 == null) return grossWeightMg;
-  final touch = TouchX100(touchX100);
-  return WeightMg(
-    grossWeightMg,
-  ).fineWeight(touch, rounding: rounding).milligrams;
+class PostStockMovementInput {
+  const PostStockMovementInput({
+    required this.businessId,
+    required this.movementDate,
+    required this.stockBucket,
+    this.productId,
+    this.customerId,
+    this.orderId,
+    required this.movementType,
+    required this.direction,
+    this.quantity = 0,
+    required this.weightMg,
+    this.touchScaled,
+    this.sourceType,
+    this.sourceId,
+    this.reversalOfId,
+    this.overrideReason,
+    this.notes,
+    this.idempotencyKey,
+  });
+
+  final String businessId;
+  final String movementDate;
+  final StockBucket stockBucket;
+  final String? productId;
+  final String? customerId;
+  final String? orderId;
+  final StockMovementType movementType;
+  final MovementDirection direction;
+  final int quantity;
+  final int weightMg;
+  final int? touchScaled;
+  final String? sourceType;
+  final String? sourceId;
+  final String? reversalOfId;
+  final String? overrideReason;
+  final String? notes;
+  final String? idempotencyKey;
 }
 
-/// Shared transactional helper that appends a stock movement AFTER enforcing
-/// negative-stock protection (owner-only override with mandatory reason).
-Future<String> insertStockMovementInTransaction(
-  DatabaseExecutor txn, {
-  required String businessId,
-  required String stockItemId,
-  required StockBucket stockBucket,
-  required StockMovementType movementType,
-  String? productId,
-  required int quantityDelta,
-  required int grossWeightDeltaMg,
-  int? touchX100,
-  required int fineWeightDeltaMg,
-  required String sourceType,
-  String? sourceId,
-  String? reason,
-  String? notes,
-  required BusinessRole actorRole,
-  bool allowOwnerNegativeOverride = false,
-  String? overrideReason,
-  String? actorProfileId,
-  String? deviceId,
-  Uuid uuid = const Uuid(),
-}) async {
-  // Check current available stock before allowing a downward movement.
-  if (grossWeightDeltaMg < 0 || quantityDelta < 0) {
-    final balRows = await txn.rawQuery(
+class NegativeStockException implements Exception {
+  NegativeStockException(this.message);
+  final String message;
+  @override
+  String toString() => message;
+}
+
+class SqliteInventoryRepository {
+  SqliteInventoryRepository({
+    required this._database,
+    required this._idGenerator,
+    required this._clock,
+    required this._mutationRecorder,
+  });
+
+  final AppDatabase _database;
+  final IdGenerator _idGenerator;
+  final AppClock _clock;
+  final LocalMutationRecorder _mutationRecorder;
+
+  /// Purely derived bucket totals from append-only `stock_movements`.
+  Future<Map<StockBucket, StockBalance>> getBucketSummary({
+    required String businessId,
+  }) async {
+    final rows = await _database.raw.rawQuery(
       '''
       SELECT
+        stock_bucket,
         COALESCE(SUM(quantity_delta), 0) AS qty,
-        COALESCE(SUM(gross_weight_delta_mg), 0) AS gross_mg
+        COALESCE(SUM(weight_delta_mg), 0) AS wt,
+        COALESCE(SUM(fine_weight_delta_mg), 0) AS fine_wt
       FROM stock_movements
-      WHERE business_id = ? AND stock_item_id = ?
-      ''',
-      [businessId, stockItemId],
+      WHERE business_id = ?
+      GROUP BY stock_bucket
+    ''',
+      [businessId],
     );
-    final currentQty = (balRows.first['qty'] as int?) ?? 0;
-    final currentGross = (balRows.first['gross_mg'] as int?) ?? 0;
 
-    final nextQty = currentQty + quantityDelta;
-    final nextGross = currentGross + grossWeightDeltaMg;
-
-    final wouldGoNegative = nextGross < 0 || nextQty < 0;
-    if (wouldGoNegative) {
-      if (!actorRole.canOverrideNegativeStock) {
-        throw StateError(
-          'Insufficient stock. Negative stock is blocked and only the business owner can override it.',
-        );
-      }
-      if (!allowOwnerNegativeOverride ||
-          overrideReason == null ||
-          overrideReason.trim().isEmpty) {
-        throw StateError(
-          'Insufficient stock (available: ${WeightMg(currentGross).formatGrams(trimTrailingZeros: true)}). '
-          'Provide an owner override reason to proceed.',
-        );
-      }
-    }
-  }
-
-  final now = DateTime.now().toUtc().toIso8601String();
-  final movementId = uuid.v4();
-  final payload = <String, Object?>{
-    'id': movementId,
-    'business_id': businessId,
-    'stock_item_id': stockItemId,
-    'movement_date': now,
-    'stock_bucket': stockBucket.dbValue,
-    'movement_type': movementType.dbValue,
-    'product_id': Validators.nullIfBlank(productId),
-    'quantity_delta': quantityDelta,
-    'gross_weight_delta_mg': grossWeightDeltaMg,
-    'touch_x100': touchX100,
-    'fine_weight_delta_mg': fineWeightDeltaMg,
-    'source_type': sourceType,
-    'source_id': Validators.nullIfBlank(sourceId),
-    'override_reason': Validators.nullIfBlank(overrideReason),
-    'reason': Validators.nullIfBlank(reason),
-    'notes': Validators.nullIfBlank(notes),
-    'device_id': deviceId,
-    'created_at': now,
-    'created_by': actorProfileId,
-    'sync_status': 'pending',
-  };
-
-  await txn.insert('stock_movements', payload);
-  await enqueueOutboxEvent(
-    txn,
-    businessId: businessId,
-    entityType: 'stock_movements',
-    entityId: movementId,
-    operation: 'insert',
-    payload: payload,
-    uuid: uuid,
-  );
-
-  if (overrideReason != null && overrideReason.trim().isNotEmpty) {
-    await insertAuditLog(
-      txn,
-      uuid: uuid,
-      businessId: businessId,
-      actorProfileId: actorProfileId,
-      deviceId: deviceId,
-      action: 'stock.negative_override',
-      entityType: 'stock_movements',
-      entityId: movementId,
-      after: {
-        'stock_item_id': stockItemId,
-        'gross_weight_delta_mg': grossWeightDeltaMg,
-        'quantity_delta': quantityDelta,
-      },
-      reason: overrideReason.trim(),
-    );
-  }
-
-  return movementId;
-}
-
-final class SqliteInventoryRepository implements InventoryRepository {
-  SqliteInventoryRepository(this._db, {Uuid? uuid})
-    : _uuid = uuid ?? const Uuid();
-
-  final Database _db;
-  final Uuid _uuid;
-
-  @override
-  Future<List<StockItemBalance>> listBalances({
-    required String businessId,
-    StockBucket? bucketFilter,
-    String searchQuery = '',
-    bool onlyLowStock = false,
-    bool onlyOutOfStock = false,
-  }) async {
-    final whereClauses = <String>['si.business_id = ?'];
-    final args = <Object?>[businessId];
-
-    if (bucketFilter != null) {
-      whereClauses.add('si.stock_bucket = ?');
-      args.add(bucketFilter.dbValue);
-    }
-
-    final q = searchQuery.trim();
-    if (q.isNotEmpty) {
-      final like = '%${q.toLowerCase()}%';
-      whereClauses.add(
-        '(LOWER(si.item_name) LIKE ? OR LOWER(si.item_code) LIKE ?)',
+    final map = <StockBucket, StockBalance>{
+      for (final bucket in StockBucket.values)
+        bucket: StockBalance(
+          bucket: bucket,
+          quantity: 0,
+          weightMg: 0,
+          fineWeightMg: 0,
+        ),
+    };
+    for (final row in rows) {
+      final bucket = StockBucket.fromDb(row['stock_bucket'] as String?);
+      map[bucket] = StockBalance(
+        bucket: bucket,
+        quantity: row['qty'] as int? ?? 0,
+        weightMg: row['wt'] as int? ?? 0,
+        fineWeightMg: row['fine_wt'] as int? ?? 0,
       );
-      args.addAll([like, like]);
     }
-
-    final rows = await _db.rawQuery('''
-      SELECT
-        si.*,
-        c.name AS category_name,
-        COALESCE(SUM(sm.quantity_delta), 0) AS available_qty,
-        COALESCE(SUM(sm.gross_weight_delta_mg), 0) AS available_gross_mg,
-        COALESCE(SUM(sm.fine_weight_delta_mg), 0) AS available_fine_mg
-      FROM stock_items si
-      LEFT JOIN products p
-        ON p.business_id = si.business_id AND p.id = si.product_id
-      LEFT JOIN product_categories c
-        ON c.business_id = p.business_id AND c.id = p.category_id
-      LEFT JOIN stock_movements sm
-        ON sm.business_id = si.business_id AND sm.stock_item_id = si.id
-      WHERE ${whereClauses.join(' AND ')}
-      GROUP BY si.id
-      ORDER BY si.stock_bucket ASC, LOWER(si.item_name) ASC
-      ''', args);
-
-    var items = rows.map(StockItemBalance.fromMap).toList();
-    if (onlyLowStock) {
-      items = items.where((i) => i.isLowStock).toList();
-    }
-    if (onlyOutOfStock) {
-      items = items.where((i) => i.isOutOfStock).toList();
-    }
-    return items;
+    return map;
   }
 
-  @override
-  Future<StockItemBalance?> getItemBalance({
+  Future<List<StockBalance>> getFinishedStockByProduct({
     required String businessId,
-    required String stockItemId,
   }) async {
-    final rows = await _db.rawQuery(
+    final rows = await _database.raw.rawQuery(
       '''
       SELECT
-        si.*,
-        c.name AS category_name,
-        COALESCE(SUM(sm.quantity_delta), 0) AS available_qty,
-        COALESCE(SUM(sm.gross_weight_delta_mg), 0) AS available_gross_mg,
-        COALESCE(SUM(sm.fine_weight_delta_mg), 0) AS available_fine_mg
-      FROM stock_items si
-      LEFT JOIN products p
-        ON p.business_id = si.business_id AND p.id = si.product_id
-      LEFT JOIN product_categories c
-        ON c.business_id = p.business_id AND c.id = p.category_id
-      LEFT JOIN stock_movements sm
-        ON sm.business_id = si.business_id AND sm.stock_item_id = si.id
-      WHERE si.business_id = ? AND si.id = ?
-      GROUP BY si.id
-      LIMIT 1
-      ''',
-      [businessId, stockItemId],
+        sm.product_id,
+        p.name AS product_name,
+        COALESCE(SUM(sm.quantity_delta), 0) AS qty,
+        COALESCE(SUM(sm.weight_delta_mg), 0) AS wt,
+        COALESCE(SUM(sm.fine_weight_delta_mg), 0) AS fine_wt
+      FROM stock_movements sm
+      LEFT JOIN products p ON p.id = sm.product_id AND p.business_id = sm.business_id
+      WHERE sm.business_id = ? AND sm.stock_bucket = 'finished_goods'
+      GROUP BY sm.product_id
+      HAVING qty != 0 OR wt != 0
+      ORDER BY p.name COLLATE NOCASE ASC
+    ''',
+      [businessId],
     );
-    if (rows.isEmpty) return null;
-    return StockItemBalance.fromMap(rows.first);
+    return [
+      for (final r in rows)
+        StockBalance(
+          bucket: StockBucket.finishedGoods,
+          productId: r['product_id'] as String?,
+          productName: (r['product_name'] as String?) ?? 'General Finished',
+          quantity: r['qty'] as int? ?? 0,
+          weightMg: r['wt'] as int? ?? 0,
+          fineWeightMg: r['fine_wt'] as int? ?? 0,
+        ),
+    ];
   }
 
-  @override
-  Future<List<StockMovementRecord>> listMovements({
+  Future<List<StockMovement>> listMovements({
     required String businessId,
-    required String stockItemId,
+    StockBucket? bucket,
+    String? productId,
+    int limit = 200,
   }) async {
-    final rows = await _db.query(
-      'stock_movements',
-      where: 'business_id = ? AND stock_item_id = ?',
-      whereArgs: [businessId, stockItemId],
-      orderBy: 'movement_date DESC, created_at DESC',
-    );
-    return rows.map(StockMovementRecord.fromMap).toList();
+    final whereParts = <String>['sm.business_id = ?'];
+    final args = <Object?>[businessId];
+    if (bucket != null) {
+      whereParts.add('sm.stock_bucket = ?');
+      args.add(bucket.dbValue);
+    }
+    if (productId != null && productId.isNotEmpty) {
+      whereParts.add('sm.product_id = ?');
+      args.add(productId);
+    }
+    args.add(limit);
+
+    final rows = await _database.raw.rawQuery('''
+      SELECT sm.*, p.name AS product_name
+      FROM stock_movements sm
+      LEFT JOIN products p ON p.id = sm.product_id AND p.business_id = sm.business_id
+      WHERE ${whereParts.join(' AND ')}
+      ORDER BY sm.movement_date DESC, sm.created_at DESC
+      LIMIT ?
+    ''', args);
+
+    return rows.map(StockMovement.fromMap).toList();
   }
 
-  @override
-  Future<StockItemBalance> createStockItem({
-    required String businessId,
-    required CreateStockItemInput input,
+  Future<StockMovement> postMovement(
+    PostStockMovementInput input, {
     String? actorProfileId,
-    String? deviceId,
   }) async {
-    final code = input.itemCode.trim().toUpperCase();
-    final name = input.itemName.trim();
-    if (code.isEmpty || name.isEmpty) {
-      throw ArgumentError('Item code and name are required.');
+    return _database.transaction(
+      (txn) => postMovementInTxn(txn, input, actorProfileId: actorProfileId),
+    );
+  }
+
+  /// Posts a stock movement inside an existing SQLite transaction so callers
+  /// (e.g., manufacturing completion) stay fully atomic.
+  Future<StockMovement> postMovementInTxn(
+    Transaction txn,
+    PostStockMovementInput input, {
+    String? actorProfileId,
+  }) async {
+    if (input.quantity < 0 || input.weightMg < 0) {
+      throw ArgumentError('Stock movement quantity and weight must be >= 0.');
     }
-    if (input.defaultTouchX100 != null) {
-      TouchX100(input.defaultTouchX100!);
+    if (input.quantity == 0 && input.weightMg == 0) {
+      throw ArgumentError('Quantity or weight must be greater than zero.');
     }
-    if (input.openingGrossWeightMg < 0 || input.openingQty < 0) {
-      throw ArgumentError('Opening stock cannot be negative.');
+    if (input.stockBucket == StockBucket.customerFineSilver) {
+      throw StateError(
+        'Customer fine silver movements are managed in Phase 4.',
+      );
+    }
+    if (input.movementType == StockMovementType.adjustment &&
+        (input.notes == null || input.notes!.trim().isEmpty)) {
+      throw ArgumentError('A reason/note is required for manual adjustments.');
     }
 
-    final now = DateTime.now().toUtc().toIso8601String();
-    final itemId = _uuid.v4();
+    final settingsRows = await txn.query(
+      'business_settings',
+      columns: ['allow_negative_stock_override', 'rounding_policy'],
+      where: 'business_id = ?',
+      whereArgs: [input.businessId],
+      limit: 1,
+    );
+    final allowOverride =
+        settingsRows.isNotEmpty &&
+        (settingsRows.first['allow_negative_stock_override'] as int? ?? 0) == 1;
+    final rounding = RoundingPolicy.fromDb(
+      settingsRows.isEmpty
+          ? null
+          : settingsRows.first['rounding_policy'] as String?,
+    );
 
-    try {
-      await _db.transaction((txn) async {
-        final payload = <String, Object?>{
-          'id': itemId,
-          'business_id': businessId,
-          'stock_bucket': input.stockBucket.dbValue,
-          'product_id': Validators.nullIfBlank(input.productId),
-          'item_code': code,
-          'item_name': name,
-          'default_touch_x100': input.defaultTouchX100,
-          'low_stock_threshold_mg': input.lowStockThresholdMg,
-          'is_active': 1,
-          'created_at': now,
-          'updated_at': now,
-          'created_by': actorProfileId,
-          'updated_by': actorProfileId,
-          'row_version': 1,
-          'sync_status': 'pending',
-        };
-        await txn.insert('stock_items', payload);
+    final sign = input.direction == MovementDirection.stockOut ? -1 : 1;
+    final qtyDelta = input.quantity * sign;
+    final wtDeltaMg = input.weightMg * sign;
 
-        await enqueueOutboxEvent(
-          txn,
-          businessId: businessId,
-          entityType: 'stock_items',
-          entityId: itemId,
-          operation: 'insert',
-          payload: payload,
-          uuid: _uuid,
-        );
+    int fineAbsMg = 0;
+    if (input.touchScaled != null && input.weightMg > 0) {
+      fineAbsMg = SilverCalculator.calculateFineWeight(
+        grossWeight: Weight.fromMilligrams(input.weightMg),
+        touch: Touch.fromScaled(input.touchScaled!),
+        policy: rounding,
+      ).milligrams;
+    }
+    final fineDeltaMg = fineAbsMg * sign;
 
-        if (input.openingGrossWeightMg > 0 || input.openingQty > 0) {
-          final fineMg = calculateFineWeightMg(
-            grossWeightMg: input.openingGrossWeightMg,
-            touchX100: input.defaultTouchX100,
-          );
-          await insertStockMovementInTransaction(
-            txn,
-            businessId: businessId,
-            stockItemId: itemId,
-            stockBucket: input.stockBucket,
-            movementType: StockMovementType.openingStock,
-            productId: input.productId,
-            quantityDelta: input.openingQty,
-            grossWeightDeltaMg: input.openingGrossWeightMg,
-            touchX100: input.defaultTouchX100,
-            fineWeightDeltaMg: fineMg,
-            sourceType: 'opening_stock',
-            sourceId: itemId,
-            reason: input.reason ?? 'Opening stock entry',
-            actorRole: BusinessRole.owner,
-            actorProfileId: actorProfileId,
-            deviceId: deviceId,
-            uuid: _uuid,
+    // Negative stock check (`STOCK-05`).
+    if (sign < 0) {
+      final balRows = await txn.rawQuery(
+        input.productId == null
+            ? '''
+              SELECT COALESCE(SUM(weight_delta_mg), 0) AS wt, COALESCE(SUM(quantity_delta), 0) AS qty
+              FROM stock_movements
+              WHERE business_id = ? AND stock_bucket = ? AND product_id IS NULL
+            '''
+            : '''
+              SELECT COALESCE(SUM(weight_delta_mg), 0) AS wt, COALESCE(SUM(quantity_delta), 0) AS qty
+              FROM stock_movements
+              WHERE business_id = ? AND stock_bucket = ? AND product_id = ?
+            ''',
+        input.productId == null
+            ? [input.businessId, input.stockBucket.dbValue]
+            : [input.businessId, input.stockBucket.dbValue, input.productId],
+      );
+      final currentWt = balRows.first['wt'] as int? ?? 0;
+      final currentQty = balRows.first['qty'] as int? ?? 0;
+      final projectedWt = currentWt + wtDeltaMg;
+      final projectedQty = currentQty + qtyDelta;
+
+      if (projectedWt < 0 || projectedQty < 0) {
+        final hasReason =
+            input.overrideReason != null &&
+            input.overrideReason!.trim().isNotEmpty;
+        if (!allowOverride || !hasReason) {
+          throw NegativeStockException(
+            allowOverride
+                ? 'Negative stock requires an override reason.'
+                : 'Negative stock is blocked for ${input.stockBucket.label}. Enable override in Settings with an audit reason if needed.',
           );
         }
-
-        await insertAuditLog(
-          txn,
-          uuid: _uuid,
-          businessId: businessId,
-          actorProfileId: actorProfileId,
-          deviceId: deviceId,
-          action: 'stock_item.created',
-          entityType: 'stock_items',
-          entityId: itemId,
-          after: {
-            'item_code': code,
-            'item_name': name,
-            'stock_bucket': input.stockBucket.dbValue,
-            'opening_gross_mg': input.openingGrossWeightMg,
-          },
-        );
-      });
-    } on DatabaseException catch (e) {
-      if (e.isUniqueConstraintError()) {
-        throw ArgumentError('Stock item code "$code" already exists.');
       }
-      rethrow;
     }
 
-    final loaded = await getItemBalance(
-      businessId: businessId,
-      stockItemId: itemId,
+    final now = _clock.nowIsoUtc();
+    final movement = StockMovement(
+      id: _idGenerator.newId(),
+      businessId: input.businessId,
+      movementDate: input.movementDate,
+      stockBucket: input.stockBucket,
+      productId: input.productId,
+      customerId: input.customerId,
+      orderId: input.orderId,
+      movementType: input.movementType,
+      direction: input.direction,
+      quantityDelta: qtyDelta,
+      weightDeltaMg: wtDeltaMg,
+      touchScaled: input.touchScaled,
+      fineWeightDeltaMg: fineDeltaMg,
+      sourceType: input.sourceType,
+      sourceId: input.sourceId,
+      reversalOfId: input.reversalOfId,
+      overrideReason: _nullIfEmpty(input.overrideReason),
+      notes: _nullIfEmpty(input.notes),
+      idempotencyKey: input.idempotencyKey ?? _idGenerator.newId(),
+      createdBy: actorProfileId,
+      createdAt: now,
     );
-    if (loaded == null) {
-      throw StateError('Created stock item could not be reloaded.');
+
+    await txn.insert('stock_movements', movement.toMap());
+    final deviceCode = await _getDeviceCode(txn);
+
+    await _mutationRecorder.enqueueOutbox(
+      txn,
+      businessId: input.businessId,
+      entityType: 'stock_movements',
+      entityId: movement.id,
+      operation: 'insert',
+      payload: movement.toMap(),
+      idempotencyKey: movement.idempotencyKey,
+    );
+
+    if (movement.overrideReason != null ||
+        movement.movementType == StockMovementType.adjustment ||
+        movement.movementType == StockMovementType.reversal) {
+      await _mutationRecorder.writeAuditLog(
+        txn,
+        businessId: input.businessId,
+        actorProfileId: actorProfileId,
+        action: movement.overrideReason != null
+            ? 'negative_stock_override'
+            : 'stock_${movement.movementType.dbValue}',
+        entityType: 'stock_movements',
+        entityId: movement.id,
+        after: movement.toMap(),
+        reason: movement.overrideReason ?? movement.notes,
+        deviceCode: deviceCode,
+      );
     }
-    return loaded;
+
+    return movement;
   }
 
-  @override
-  Future<StockMovementRecord> recordMovement({
+  /// Appends an opposing reversal movement without deleting original history.
+  Future<StockMovement> reverseMovement({
     required String businessId,
-    required StockAdjustmentInput input,
-    required BusinessRole actorRole,
+    required String movementId,
+    required String reason,
     String? actorProfileId,
-    String? deviceId,
   }) async {
-    if (input.reason.trim().isEmpty) {
-      throw ArgumentError('A reason is required for stock movements.');
-    }
-    if (input.grossWeightDeltaMg == 0 && input.quantityDelta == 0) {
-      throw ArgumentError('Enter a non-zero quantity or weight change.');
+    if (reason.trim().isEmpty) {
+      throw ArgumentError('A reason is required to reverse a stock movement.');
     }
 
-    late String movementId;
-    await _db.transaction((txn) async {
+    return _database.transaction((txn) async {
       final rows = await txn.query(
-        'stock_items',
+        'stock_movements',
         where: 'business_id = ? AND id = ?',
-        whereArgs: [businessId, input.stockItemId],
+        whereArgs: [businessId, movementId],
         limit: 1,
       );
       if (rows.isEmpty) {
-        throw ArgumentError('Stock item not found in active business.');
+        throw StateError('Stock movement not found in active business.');
       }
-      final item = rows.first;
-      final bucket = StockBucket.fromDbValue(item['stock_bucket'] as String?);
-      final touch = input.touchX100 ?? (item['default_touch_x100'] as int?);
-      final fineMg = calculateFineWeightMg(
-        grossWeightMg: input.grossWeightDeltaMg,
-        touchX100: touch,
-      );
+      final original = StockMovement.fromMap(rows.first);
+      if (original.reversalOfId != null) {
+        throw StateError('A reversal entry cannot be reversed again.');
+      }
 
-      movementId = await insertStockMovementInTransaction(
-        txn,
-        businessId: businessId,
-        stockItemId: input.stockItemId,
-        stockBucket: bucket,
-        movementType: input.movementType,
-        productId: item['product_id'] as String?,
-        quantityDelta: input.quantityDelta,
-        grossWeightDeltaMg: input.grossWeightDeltaMg,
-        touchX100: touch,
-        fineWeightDeltaMg: fineMg,
-        sourceType: 'manual_adjustment',
-        sourceId: input.stockItemId,
-        reason: input.reason,
-        notes: input.notes,
-        actorRole: actorRole,
-        allowOwnerNegativeOverride: input.allowOwnerNegativeOverride,
-        overrideReason: input.overrideReason,
-        actorProfileId: actorProfileId,
-        deviceId: deviceId,
-        uuid: _uuid,
-      );
+      final reversedDirection = original.direction == MovementDirection.stockIn
+          ? MovementDirection.stockOut
+          : MovementDirection.stockIn;
 
-      await insertAuditLog(
+      return postMovementInTxn(
         txn,
-        uuid: _uuid,
-        businessId: businessId,
+        PostStockMovementInput(
+          businessId: businessId,
+          movementDate: _clock.nowIsoUtc().substring(0, 10),
+          stockBucket: original.stockBucket,
+          productId: original.productId,
+          customerId: original.customerId,
+          orderId: original.orderId,
+          movementType: StockMovementType.reversal,
+          direction: reversedDirection,
+          quantity: original.quantityDelta.abs(),
+          weightMg: original.weightDeltaMg.abs(),
+          touchScaled: original.touchScaled,
+          sourceType: 'reversal',
+          sourceId: original.id,
+          reversalOfId: original.id,
+          notes: reason.trim(),
+          overrideReason: reason.trim(),
+        ),
         actorProfileId: actorProfileId,
-        deviceId: deviceId,
-        action: 'stock.adjusted',
-        entityType: 'stock_movements',
-        entityId: movementId,
-        after: {
-          'stock_item_id': input.stockItemId,
-          'movement_type': input.movementType.dbValue,
-          'quantity_delta': input.quantityDelta,
-          'gross_weight_delta_mg': input.grossWeightDeltaMg,
-          'fine_weight_delta_mg': fineMg,
-        },
-        reason: input.reason,
       );
     });
+  }
 
-    final rows = await _db.query(
-      'stock_movements',
-      where: 'business_id = ? AND id = ?',
-      whereArgs: [businessId, movementId],
+  Future<String?> _getDeviceCode(Transaction txn) async {
+    final rows = await txn.query(
+      'app_settings',
+      columns: ['value'],
+      where: 'key = ?',
+      whereArgs: [AppSettingsKeys.deviceSeriesCode],
       limit: 1,
     );
-    return StockMovementRecord.fromMap(rows.first);
+    if (rows.isEmpty) return null;
+    return rows.first['value'] as String?;
+  }
+
+  String? _nullIfEmpty(String? raw) {
+    final v = raw?.trim();
+    return (v == null || v.isEmpty) ? null : v;
   }
 }

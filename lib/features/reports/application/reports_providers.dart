@@ -1,39 +1,74 @@
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
-import '../../../core/providers/core_providers.dart';
-import '../data/sqlite_reports_service.dart';
+import '../../business_setup/application/business_providers.dart';
+import '../data/sqlite_reports_repository.dart';
 
-final reportsServiceProvider = Provider<SqliteReportsService>((ref) {
-  return SqliteReportsService(ref.watch(appDatabaseProvider).db);
+final reportsRepositoryProvider = Provider<SqliteReportsRepository>((ref) {
+  return SqliteReportsRepository(database: ref.watch(appDatabaseProvider));
 });
 
-typedef ReportQuery = ({
-  ReportType type,
-  DateTime? fromDate,
-  DateTime? toDate,
-  String? customerId,
-});
+class SelectedReportTypeNotifier extends Notifier<ReportType> {
+  @override
+  ReportType build() => ReportType.salesByPeriod;
+  void select(ReportType type) => state = type;
+}
 
-final reportDataProvider = FutureProvider.family<ReportTableData, ReportQuery>((
-  ref,
-  q,
-) async {
-  final active = await ref.watch(activeBusinessProvider.future);
-  if (active == null) {
+final selectedReportTypeProvider =
+    NotifierProvider<SelectedReportTypeNotifier, ReportType>(
+      SelectedReportTypeNotifier.new,
+    );
+
+class ReportGroupByMonthNotifier extends Notifier<bool> {
+  @override
+  bool build() => false;
+  void setValue(bool v) => state = v;
+}
+
+final reportGroupByMonthProvider =
+    NotifierProvider<ReportGroupByMonthNotifier, bool>(
+      ReportGroupByMonthNotifier.new,
+    );
+
+class ReportDateFilter {
+  const ReportDateFilter({this.fromDate, this.toDate});
+  final String? fromDate;
+  final String? toDate;
+}
+
+class ReportDateFilterNotifier extends Notifier<ReportDateFilter> {
+  @override
+  ReportDateFilter build() => const ReportDateFilter();
+  void setRange({String? fromDate, String? toDate}) {
+    state = ReportDateFilter(fromDate: fromDate, toDate: toDate);
+  }
+}
+
+final reportDateFilterProvider =
+    NotifierProvider<ReportDateFilterNotifier, ReportDateFilter>(
+      ReportDateFilterNotifier.new,
+    );
+
+final activeReportDataProvider = FutureProvider<ReportTableData>((ref) async {
+  final businessId = ref.watch(activeBusinessIdProvider).value;
+  final type = ref.watch(selectedReportTypeProvider);
+  final filter = ref.watch(reportDateFilterProvider);
+  final groupByMonth = ref.watch(reportGroupByMonthProvider);
+  if (businessId == null) {
     return ReportTableData(
-      title: q.type.label,
-      columns: const [],
+      type: type,
+      title: type.label,
+      dateRangeLabel: 'No business selected',
+      headers: const [],
       rows: const [],
-      summaryNote: 'No active business selected.',
     );
   }
   return ref
-      .watch(reportsServiceProvider)
+      .watch(reportsRepositoryProvider)
       .generate(
-        businessId: active.business.id,
-        type: q.type,
-        fromDate: q.fromDate,
-        toDate: q.toDate,
-        customerId: q.customerId,
+        businessId: businessId,
+        type: type,
+        fromDate: filter.fromDate,
+        toDate: filter.toDate,
+        groupByMonth: groupByMonth,
       );
 });

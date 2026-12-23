@@ -89,13 +89,13 @@ BEGIN
     BEGIN
         BLOCK "040904e4"
         BEGIN
-            VALUE "CompanyName", "com.vpjeweltech" "\0"
-            VALUE "FileDescription", "vp_silver_wholesale" "\0"
+            VALUE "CompanyName", "com.example" "\0"
+            VALUE "FileDescription", "silvershop_management" "\0"
             VALUE "FileVersion", VERSION_AS_STRING "\0"
-            VALUE "InternalName", "vp_silver_wholesale" "\0"
-            VALUE "LegalCopyright", "Copyright (C) 2026 com.vpjeweltech. All rights reserved." "\0"
-            VALUE "OriginalFilename", "vp_silver_wholesale.exe" "\0"
-            VALUE "ProductName", "vp_silver_wholesale" "\0"
+            VALUE "InternalName", "silvershop_management" "\0"
+            VALUE "LegalCopyright", "Copyright (C) 2026 com.example. All rights reserved." "\0"
+            VALUE "OriginalFilename", "silvershop_management.exe" "\0"
+            VALUE "ProductName", "silvershop_management" "\0"
             VALUE "ProductVersion", VERSION_AS_STRING "\0"
         END
     END

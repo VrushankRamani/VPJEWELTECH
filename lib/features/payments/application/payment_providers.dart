@@ -1,46 +1,56 @@
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
-import '../../../core/providers/core_providers.dart';
+import '../../../shared/models/finance.dart';
+import '../../business_setup/application/business_providers.dart';
+import '../../ledger/application/ledger_providers.dart';
 import '../data/sqlite_payment_repository.dart';
-import '../domain/payment_models.dart';
-import '../domain/payment_repository.dart';
 
-final paymentRepositoryProvider = Provider<PaymentRepository>((ref) {
-  final db = ref.watch(appDatabaseProvider).db;
-  return SqlitePaymentRepository(db);
+final paymentRepositoryProvider = Provider<SqlitePaymentRepository>((ref) {
+  return SqlitePaymentRepository(
+    database: ref.watch(appDatabaseProvider),
+    idGenerator: ref.watch(idGeneratorProvider),
+    clock: ref.watch(appClockProvider),
+    mutationRecorder: ref.watch(mutationRecorderProvider),
+    ledgerRepository: ref.watch(ledgerRepositoryProvider),
+  );
 });
 
-final paymentsListProvider = FutureProvider.family<List<PaymentRecord>, String>(
-  (ref, search) async {
-    final active = await ref.watch(activeBusinessProvider.future);
-    if (active == null) return const [];
-    return ref
-        .watch(paymentRepositoryProvider)
-        .listPayments(businessId: active.business.id, searchQuery: search);
-  },
-);
+final paymentsListProvider = FutureProvider<List<Payment>>((ref) async {
+  final businessId = ref.watch(activeBusinessIdProvider).value;
+  if (businessId == null) return const [];
+  return ref
+      .watch(paymentRepositoryProvider)
+      .listPayments(businessId: businessId);
+});
 
-final customerPaymentsProvider =
-    FutureProvider.family<List<PaymentRecord>, String>((ref, customerId) async {
-      final active = await ref.watch(activeBusinessProvider.future);
-      if (active == null) return const [];
+final customerPaymentsProvider = FutureProvider.family<List<Payment>, String>((
+  ref,
+  customerId,
+) async {
+  final businessId = ref.watch(activeBusinessIdProvider).value;
+  if (businessId == null) return const [];
+  return ref
+      .watch(paymentRepositoryProvider)
+      .listPayments(businessId: businessId, customerId: customerId);
+});
+
+final invoicePaymentSummaryProvider =
+    FutureProvider.family<InvoicePaymentSummary, String>((
+      ref,
+      invoiceId,
+    ) async {
+      final businessId = ref.watch(activeBusinessIdProvider).value;
+      if (businessId == null) {
+        return const InvoicePaymentSummary(
+          invoiceTotalPaise: 0,
+          amountPaidPaise: 0,
+          creditNotesAppliedPaise: 0,
+        );
+      }
       return ref
           .watch(paymentRepositoryProvider)
-          .listPayments(businessId: active.business.id, customerId: customerId);
-    });
-
-final customerDuesListProvider =
-    FutureProvider.family<
-      List<CustomerDueSummary>,
-      ({String search, CustomerDueStatus? status})
-    >((ref, filter) async {
-      final active = await ref.watch(activeBusinessProvider.future);
-      if (active == null) return const [];
-      return ref
-          .watch(paymentRepositoryProvider)
-          .listCustomerDues(
-            businessId: active.business.id,
-            searchQuery: filter.search,
-            statusFilter: filter.status,
+          .getInvoicePaymentSummary(
+            businessId: businessId,
+            invoiceId: invoiceId,
           );
     });

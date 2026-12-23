@@ -1,320 +1,312 @@
-import 'package:sqflite_common/sqlite_api.dart';
+import 'package:sqflite/sqflite.dart';
 
-import 'migration.dart';
+import '../database_migration.dart';
 
-/// Phase 6 schema migration (`v6`):
-/// Sales Returns & Inspection, Customer Fine Silver Lots & Metal Ledger.
+/// Migration v6 — Phase 6 Payments, Allocations, Financial Ledger, Returns &
+/// Credit Notes.
 ///
-/// Key invariants:
-/// - Forward-only; never modifies `MigrationV1`–`MigrationV5`.
-/// - All business-owned tables include `business_id`, `UNIQUE (business_id, id)`,
-///   and composite tenant-safe foreign keys.
-/// - Physical sales returns are strictly separated from financial credit notes;
-///   stock movements happen ONLY after an inspection decision (`restock` / `scrap`).
-/// - Customer-owned fine silver lives in `fine_silver_deposits` + append-only
-///   `fine_silver_movements` and is NEVER mixed with cash `ledger_entries` or
-///   business-owned `stock_items` unless explicitly purchased (`outright_purchase`).
-/// - Backup/restore reuses SQLite schema metadata (`schema_migrations`).
-final class MigrationV6 implements DatabaseMigration {
+/// Includes idempotent backfill into `ledger_entries` for existing `v5`
+/// customers with non-zero `opening_balance_paise` and already-`issued` /
+/// `cancelled` `invoices` (zero double-counting).
+///
+/// Phase 7+ tables/packages are intentionally deferred.
+class MigrationV6 implements DatabaseMigration {
   const MigrationV6();
 
   @override
   int get version => 6;
 
   @override
-  String get name => 'phase6_returns_and_fine_silver';
+  String get description =>
+      'Add payments, allocations, ledger_entries, returns, return_items, credit_notes, and backfill v5 balances';
 
   @override
   Future<void> up(DatabaseExecutor db) async {
-    // Explicit ownership default ('ask' forces user to choose on every deposit).
     await db.execute('''
-      ALTER TABLE business_settings
-      ADD COLUMN default_fine_ownership_mode TEXT NOT NULL DEFAULT 'ask'
-        CHECK (default_fine_ownership_mode IN ('ask', 'customer_owned', 'outright_purchase'));
-    ''');
-
-    // -------------------------------------------------------------------------
-    // 1. Sales Returns & Inspection Items
-    // -------------------------------------------------------------------------
-    await db.execute('''
-      CREATE TABLE sales_returns (
+      CREATE TABLE payments (
         id TEXT PRIMARY KEY,
-        business_id TEXT NOT NULL REFERENCES businesses(id),
-        return_number TEXT NOT NULL,
-        invoice_id TEXT NOT NULL,
+        business_id TEXT NOT NULL,
         customer_id TEXT NOT NULL,
-        return_date TEXT NOT NULL,
-        customer_reason TEXT NOT NULL,
-        internal_notes TEXT,
-        status TEXT NOT NULL DEFAULT 'requested'
-          CHECK (status IN (
-            'requested', 'received', 'under_inspection',
-            'approved', 'partially_approved', 'rejected', 'completed'
-          )),
+        payment_number TEXT NOT NULL,
+        payment_date TEXT NOT NULL,
+        amount_paise INTEGER NOT NULL CHECK (amount_paise > 0),
+        method TEXT NOT NULL CHECK (method IN ('cash', 'bank_transfer', 'upi', 'cheque', 'other', 'metal_settlement')),
+        reference_no TEXT,
+        notes TEXT,
+        status TEXT NOT NULL DEFAULT 'posted' CHECK (status IN ('posted', 'reversed')),
+        reversal_of_id TEXT,
+        reversal_reason TEXT,
+        idempotency_key TEXT NOT NULL UNIQUE,
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL,
-        server_updated_at TEXT,
-        created_by TEXT REFERENCES profiles(id),
-        updated_by TEXT REFERENCES profiles(id),
-        row_version INTEGER NOT NULL DEFAULT 1,
-        sync_status TEXT NOT NULL DEFAULT 'pending'
-          CHECK (sync_status IN ('pending', 'syncing', 'synced', 'failed', 'conflict')),
-        UNIQUE (business_id, id),
-        UNIQUE (business_id, return_number),
-        FOREIGN KEY (business_id, invoice_id)
-          REFERENCES invoices(business_id, id) ON DELETE RESTRICT,
-        FOREIGN KEY (business_id, customer_id)
-          REFERENCES customers(business_id, id) ON DELETE RESTRICT
+        created_by TEXT,
+        updated_by TEXT,
+        sync_status TEXT NOT NULL DEFAULT 'pending',
+        version INTEGER NOT NULL DEFAULT 1 CHECK (version >= 1),
+        UNIQUE (business_id, payment_number),
+        FOREIGN KEY (business_id) REFERENCES businesses(id) ON DELETE RESTRICT,
+        FOREIGN KEY (customer_id) REFERENCES customers(id) ON DELETE RESTRICT,
+        FOREIGN KEY (reversal_of_id) REFERENCES payments(id) ON DELETE RESTRICT
       );
     ''');
 
     await db.execute('''
-      CREATE TABLE sales_return_items (
+      CREATE INDEX idx_payments_business_customer
+        ON payments(business_id, customer_id, payment_date DESC);
+    ''');
+
+    await db.execute('''
+      CREATE TABLE payment_allocations (
         id TEXT PRIMARY KEY,
-        business_id TEXT NOT NULL REFERENCES businesses(id),
+        business_id TEXT NOT NULL,
+        payment_id TEXT NOT NULL,
+        invoice_id TEXT NOT NULL,
+        allocated_paise INTEGER NOT NULL CHECK (allocated_paise > 0),
+        allocated_at TEXT NOT NULL,
+        created_by TEXT,
+        sync_status TEXT NOT NULL DEFAULT 'pending',
+        FOREIGN KEY (business_id) REFERENCES businesses(id) ON DELETE RESTRICT,
+        FOREIGN KEY (payment_id) REFERENCES payments(id) ON DELETE RESTRICT,
+        FOREIGN KEY (invoice_id) REFERENCES invoices(id) ON DELETE RESTRICT
+      );
+    ''');
+
+    await db.execute('''
+      CREATE INDEX idx_payment_allocations_invoice
+        ON payment_allocations(business_id, invoice_id);
+    ''');
+
+    await db.execute('''
+      CREATE INDEX idx_payment_allocations_payment
+        ON payment_allocations(business_id, payment_id);
+    ''');
+
+    // Append-only financial ledger (separate from customer fine silver).
+    // Running balance = SUM(debit_paise) - SUM(credit_paise).
+    await db.execute('''
+      CREATE TABLE ledger_entries (
+        id TEXT PRIMARY KEY,
+        business_id TEXT NOT NULL,
+        customer_id TEXT NOT NULL,
+        entry_date TEXT NOT NULL,
+        entry_type TEXT NOT NULL CHECK (entry_type IN ('opening_balance', 'invoice_debit', 'payment_credit', 'credit_note', 'debit_note', 'adjustment', 'reversal')),
+        debit_paise INTEGER NOT NULL DEFAULT 0 CHECK (debit_paise >= 0),
+        credit_paise INTEGER NOT NULL DEFAULT 0 CHECK (credit_paise >= 0),
+        source_type TEXT,
+        source_id TEXT,
+        description TEXT NOT NULL,
+        reversal_of_id TEXT,
+        idempotency_key TEXT NOT NULL UNIQUE,
+        created_by TEXT,
+        created_at TEXT NOT NULL,
+        sync_status TEXT NOT NULL DEFAULT 'pending',
+        FOREIGN KEY (business_id) REFERENCES businesses(id) ON DELETE RESTRICT,
+        FOREIGN KEY (customer_id) REFERENCES customers(id) ON DELETE RESTRICT,
+        FOREIGN KEY (reversal_of_id) REFERENCES ledger_entries(id) ON DELETE RESTRICT
+      );
+    ''');
+
+    await db.execute('''
+      CREATE INDEX idx_ledger_entries_customer_date
+        ON ledger_entries(business_id, customer_id, entry_date, created_at);
+    ''');
+
+    await db.execute('''
+      CREATE TABLE returns (
+        id TEXT PRIMARY KEY,
+        business_id TEXT NOT NULL,
+        customer_id TEXT NOT NULL,
+        invoice_id TEXT NOT NULL,
+        order_id TEXT,
+        return_number TEXT NOT NULL,
+        return_date TEXT NOT NULL,
+        reason_category TEXT NOT NULL CHECK (reason_category IN ('defect', 'wrong_item', 'excess', 'other')),
+        reason_notes TEXT,
+        inspection_status TEXT NOT NULL DEFAULT 'pending' CHECK (inspection_status IN ('pending', 'inspected', 'resolved')),
+        replacement_order_id TEXT,
+        status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open', 'resolved', 'cancelled')),
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        created_by TEXT,
+        updated_by TEXT,
+        sync_status TEXT NOT NULL DEFAULT 'pending',
+        version INTEGER NOT NULL DEFAULT 1 CHECK (version >= 1),
+        UNIQUE (business_id, return_number),
+        FOREIGN KEY (business_id) REFERENCES businesses(id) ON DELETE RESTRICT,
+        FOREIGN KEY (customer_id) REFERENCES customers(id) ON DELETE RESTRICT,
+        FOREIGN KEY (invoice_id) REFERENCES invoices(id) ON DELETE RESTRICT,
+        FOREIGN KEY (order_id) REFERENCES orders(id) ON DELETE RESTRICT,
+        FOREIGN KEY (replacement_order_id) REFERENCES orders(id) ON DELETE RESTRICT
+      );
+    ''');
+
+    await db.execute('''
+      CREATE INDEX idx_returns_business_status
+        ON returns(business_id, inspection_status, return_date DESC);
+    ''');
+
+    await db.execute('''
+      CREATE TABLE return_items (
+        id TEXT PRIMARY KEY,
+        business_id TEXT NOT NULL,
         return_id TEXT NOT NULL,
         invoice_item_id TEXT NOT NULL,
         product_id TEXT NOT NULL,
-        product_name_snapshot TEXT NOT NULL,
-        sku_snapshot TEXT NOT NULL,
-        returned_qty INTEGER NOT NULL DEFAULT 0 CHECK (returned_qty >= 0),
-        returned_gross_weight_mg INTEGER NOT NULL DEFAULT 0 CHECK (returned_gross_weight_mg >= 0),
-        touch_x100 INTEGER
-          CHECK (touch_x100 IS NULL OR (touch_x100 >= 0 AND touch_x100 <= 100000)),
-        -- Inspection decision (stock moves ONLY after confirmation)
-        outcome TEXT NOT NULL DEFAULT 'pending'
-          CHECK (outcome IN (
-            'pending', 'restock', 'repair', 'rework',
-            'scrap', 'reject', 'replace', 'credit_only'
-          )),
-        inspected_qty INTEGER CHECK (inspected_qty IS NULL OR inspected_qty >= 0),
-        inspected_gross_weight_mg INTEGER CHECK (inspected_gross_weight_mg IS NULL OR inspected_gross_weight_mg >= 0),
-        inspected_touch_x100 INTEGER
-          CHECK (inspected_touch_x100 IS NULL OR (inspected_touch_x100 >= 0 AND inspected_touch_x100 <= 100000)),
+        returned_quantity INTEGER NOT NULL DEFAULT 0 CHECK (returned_quantity >= 0),
+        returned_weight_mg INTEGER NOT NULL DEFAULT 0 CHECK (returned_weight_mg >= 0),
+        touch_scaled INTEGER CHECK (touch_scaled IS NULL OR (touch_scaled >= 1 AND touch_scaled <= 100000)),
+        accepted_quantity INTEGER NOT NULL DEFAULT 0 CHECK (accepted_quantity >= 0),
+        accepted_weight_mg INTEGER NOT NULL DEFAULT 0 CHECK (accepted_weight_mg >= 0),
+        rejected_quantity INTEGER NOT NULL DEFAULT 0 CHECK (rejected_quantity >= 0),
+        rejected_weight_mg INTEGER NOT NULL DEFAULT 0 CHECK (rejected_weight_mg >= 0),
+        outcome TEXT CHECK (outcome IS NULL OR outcome IN ('restock', 'repair', 'rework', 'scrap_reject', 'replace', 'credit_note')),
         inspection_notes TEXT,
-        decision_reason TEXT,
-        stock_movement_id TEXT,
-        inspected_at TEXT,
-        inspected_by TEXT REFERENCES profiles(id),
-        created_at TEXT NOT NULL,
-        updated_at TEXT NOT NULL,
-        server_updated_at TEXT,
-        sync_status TEXT NOT NULL DEFAULT 'pending'
-          CHECK (sync_status IN ('pending', 'syncing', 'synced', 'failed', 'conflict')),
-        UNIQUE (business_id, id),
-        FOREIGN KEY (business_id, return_id)
-          REFERENCES sales_returns(business_id, id) ON DELETE RESTRICT,
-        FOREIGN KEY (business_id, invoice_item_id)
-          REFERENCES invoice_items(business_id, id) ON DELETE RESTRICT,
-        FOREIGN KEY (business_id, product_id)
-          REFERENCES products(business_id, id) ON DELETE RESTRICT,
-        FOREIGN KEY (business_id, stock_movement_id)
-          REFERENCES stock_movements(business_id, id) ON DELETE RESTRICT
-      );
-    ''');
-
-    // -------------------------------------------------------------------------
-    // 2. Fine Silver Deposit Lots (customer metal vs outright purchase)
-    // -------------------------------------------------------------------------
-    await db.execute('''
-      CREATE TABLE fine_silver_deposits (
-        id TEXT PRIMARY KEY,
-        business_id TEXT NOT NULL REFERENCES businesses(id),
-        deposit_number TEXT NOT NULL,
-        customer_id TEXT NOT NULL,
-        deposit_date TEXT NOT NULL,
-        ownership_mode TEXT NOT NULL
-          CHECK (ownership_mode IN ('customer_owned', 'outright_purchase')),
-        gross_weight_mg INTEGER NOT NULL CHECK (gross_weight_mg > 0),
-        declared_touch_x100 INTEGER NOT NULL
-          CHECK (declared_touch_x100 >= 0 AND declared_touch_x100 <= 100000),
-        tested_touch_x100 INTEGER
-          CHECK (tested_touch_x100 IS NULL OR (tested_touch_x100 >= 0 AND tested_touch_x100 <= 100000)),
-        applied_touch_x100 INTEGER NOT NULL
-          CHECK (applied_touch_x100 >= 0 AND applied_touch_x100 <= 100000),
-        applied_touch_basis TEXT NOT NULL DEFAULT 'declared'
-          CHECK (applied_touch_basis IN ('declared', 'tested', 'manual_override')),
-        touch_verification_status TEXT NOT NULL DEFAULT 'declared_only'
-          CHECK (touch_verification_status IN ('declared_only', 'verified', 'overridden')),
         override_reason TEXT,
-        -- Calculated fine weight (gross * applied_touch / 100000)
-        fine_weight_mg INTEGER NOT NULL CHECK (fine_weight_mg >= 0),
-        -- Locked fine silver rate snapshot
-        rate_lock_id TEXT,
-        applied_rate_micro_inr_per_g INTEGER NOT NULL CHECK (applied_rate_micro_inr_per_g > 0),
-        rate_source TEXT NOT NULL,
-        rate_effective_at TEXT NOT NULL,
-        -- Valuation & deduction (strictly separate from selling markup)
-        valuation_mode TEXT NOT NULL DEFAULT 'formula'
-          CHECK (valuation_mode IN ('formula', 'direct_agreed', 'metal_only')),
-        deduction_basis TEXT NOT NULL DEFAULT 'none'
-          CHECK (deduction_basis IN ('none', 'fine_weight', 'rate', 'final_value')),
-        deduction_pct_x10000 INTEGER NOT NULL DEFAULT 0 CHECK (deduction_pct_x10000 >= 0),
-        gross_fine_value_paise INTEGER NOT NULL DEFAULT 0 CHECK (gross_fine_value_paise >= 0),
-        deduction_amount_paise INTEGER NOT NULL DEFAULT 0 CHECK (deduction_amount_paise >= 0),
-        accepted_fine_weight_mg INTEGER NOT NULL CHECK (accepted_fine_weight_mg >= 0),
-        accepted_value_paise INTEGER NOT NULL DEFAULT 0 CHECK (accepted_value_paise >= 0),
-        -- Optional explicit links ONLY for outright_purchase mode
-        ledger_entry_id TEXT,
-        stock_movement_id TEXT,
-        status TEXT NOT NULL DEFAULT 'available'
-          CHECK (status IN ('available', 'partially_used', 'fully_used', 'returned', 'reversed')),
-        notes TEXT,
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL,
-        server_updated_at TEXT,
-        created_by TEXT REFERENCES profiles(id),
-        updated_by TEXT REFERENCES profiles(id),
-        row_version INTEGER NOT NULL DEFAULT 1,
-        sync_status TEXT NOT NULL DEFAULT 'pending'
-          CHECK (sync_status IN ('pending', 'syncing', 'synced', 'failed', 'conflict')),
-        UNIQUE (business_id, id),
-        UNIQUE (business_id, deposit_number),
-        FOREIGN KEY (business_id, customer_id)
-          REFERENCES customers(business_id, id) ON DELETE RESTRICT,
-        FOREIGN KEY (business_id, rate_lock_id)
-          REFERENCES rate_locks(business_id, id) ON DELETE RESTRICT,
-        FOREIGN KEY (business_id, ledger_entry_id)
-          REFERENCES ledger_entries(business_id, id) ON DELETE RESTRICT,
-        FOREIGN KEY (business_id, stock_movement_id)
-          REFERENCES stock_movements(business_id, id) ON DELETE RESTRICT
+        created_by TEXT,
+        updated_by TEXT,
+        sync_status TEXT NOT NULL DEFAULT 'pending',
+        version INTEGER NOT NULL DEFAULT 1 CHECK (version >= 1),
+        FOREIGN KEY (business_id) REFERENCES businesses(id) ON DELETE RESTRICT,
+        FOREIGN KEY (return_id) REFERENCES returns(id) ON DELETE RESTRICT,
+        FOREIGN KEY (invoice_item_id) REFERENCES invoice_items(id) ON DELETE RESTRICT,
+        FOREIGN KEY (product_id) REFERENCES products(id) ON DELETE RESTRICT
       );
     ''');
 
-    // -------------------------------------------------------------------------
-    // 3. Append-Only Customer Fine Silver Metal Ledger
-    // -------------------------------------------------------------------------
     await db.execute('''
-      CREATE TABLE fine_silver_movements (
+      CREATE TABLE credit_notes (
         id TEXT PRIMARY KEY,
-        business_id TEXT NOT NULL REFERENCES businesses(id),
+        business_id TEXT NOT NULL,
         customer_id TEXT NOT NULL,
-        deposit_id TEXT NOT NULL,
-        movement_date TEXT NOT NULL,
-        movement_type TEXT NOT NULL CHECK (movement_type IN (
-          'deposit', 'partial_usage', 'full_usage', 'manufacturing_consumption',
-          'returned_to_customer', 'adjustment', 'reversal'
-        )),
-        gross_weight_delta_mg INTEGER NOT NULL DEFAULT 0,
-        fine_weight_delta_mg INTEGER NOT NULL DEFAULT 0,
-        source_type TEXT NOT NULL,
-        source_id TEXT,
-        reversal_of_id TEXT,
-        reason TEXT,
-        notes TEXT,
+        invoice_id TEXT,
+        return_id TEXT,
+        credit_note_number TEXT NOT NULL,
+        issue_date TEXT NOT NULL,
+        amount_paise INTEGER NOT NULL CHECK (amount_paise > 0),
+        reason TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'issued' CHECK (status IN ('issued', 'cancelled')),
+        idempotency_key TEXT NOT NULL UNIQUE,
         created_at TEXT NOT NULL,
-        server_updated_at TEXT,
-        created_by TEXT REFERENCES profiles(id),
-        sync_status TEXT NOT NULL DEFAULT 'pending'
-          CHECK (sync_status IN ('pending', 'syncing', 'synced', 'failed', 'conflict')),
-        UNIQUE (business_id, id),
-        FOREIGN KEY (business_id, customer_id)
-          REFERENCES customers(business_id, id) ON DELETE RESTRICT,
-        FOREIGN KEY (business_id, deposit_id)
-          REFERENCES fine_silver_deposits(business_id, id) ON DELETE RESTRICT,
-        FOREIGN KEY (business_id, reversal_of_id)
-          REFERENCES fine_silver_movements(business_id, id) ON DELETE RESTRICT
+        updated_at TEXT NOT NULL,
+        created_by TEXT,
+        updated_by TEXT,
+        sync_status TEXT NOT NULL DEFAULT 'pending',
+        version INTEGER NOT NULL DEFAULT 1 CHECK (version >= 1),
+        UNIQUE (business_id, credit_note_number),
+        FOREIGN KEY (business_id) REFERENCES businesses(id) ON DELETE RESTRICT,
+        FOREIGN KEY (customer_id) REFERENCES customers(id) ON DELETE RESTRICT,
+        FOREIGN KEY (invoice_id) REFERENCES invoices(id) ON DELETE RESTRICT,
+        FOREIGN KEY (return_id) REFERENCES returns(id) ON DELETE RESTRICT
       );
     ''');
 
-    // Indexes
-    await db.execute(
-      'CREATE INDEX idx_sales_returns_biz_invoice ON sales_returns (business_id, invoice_id);',
-    );
-    await db.execute(
-      'CREATE INDEX idx_sales_returns_biz_customer ON sales_returns (business_id, customer_id, return_date DESC);',
-    );
-    await db.execute(
-      'CREATE INDEX idx_sales_return_items_return ON sales_return_items (business_id, return_id);',
-    );
-    await db.execute(
-      'CREATE INDEX idx_sales_return_items_inv_item ON sales_return_items (business_id, invoice_item_id);',
-    );
-    await db.execute(
-      'CREATE INDEX idx_fine_deposits_biz_customer ON fine_silver_deposits (business_id, customer_id, deposit_date DESC);',
-    );
-    await db.execute(
-      'CREATE INDEX idx_fine_deposits_biz_mode ON fine_silver_deposits (business_id, ownership_mode);',
-    );
-    await db.execute(
-      'CREATE INDEX idx_fine_movements_deposit ON fine_silver_movements (business_id, deposit_id, movement_date ASC);',
-    );
-    await db.execute(
-      'CREATE INDEX idx_fine_movements_customer ON fine_silver_movements (business_id, customer_id, movement_date DESC);',
-    );
-
-    // -------------------------------------------------------------------------
-    // Immutability & append-only triggers
-    // -------------------------------------------------------------------------
     await db.execute('''
-      CREATE TRIGGER trg_sales_returns_no_delete
-      BEFORE DELETE ON sales_returns
-      BEGIN
-        SELECT RAISE(ABORT, 'sales_returns cannot be deleted; keep audit history');
-      END;
+      CREATE INDEX IF NOT EXISTS idx_fine_silver_allocations_payment
+        ON fine_silver_allocations(business_id, linked_payment_id);
     ''');
 
-    await db.execute('''
-      CREATE TRIGGER trg_fine_deposits_no_delete
-      BEFORE DELETE ON fine_silver_deposits
-      BEGIN
-        SELECT RAISE(ABORT, 'fine_silver_deposits cannot be deleted; use reversal');
-      END;
-    ''');
+    // Idempotent backfill for existing v5 data (no double-counting).
+    final customers = await db.query(
+      'customers',
+      columns: ['id', 'business_id', 'opening_balance_paise', 'created_at'],
+      where: 'opening_balance_paise != 0',
+    );
+    for (final c in customers) {
+      final cid = c['id']! as String;
+      final ob = c['opening_balance_paise'] as int;
+      final createdAt = c['created_at']! as String;
+      await db.execute(
+        '''
+        INSERT OR IGNORE INTO ledger_entries (
+          id, business_id, customer_id, entry_date, entry_type,
+          debit_paise, credit_paise, source_type, source_id, description,
+          idempotency_key, created_at, sync_status
+        ) VALUES (?, ?, ?, ?, 'opening_balance', ?, ?, 'customer_opening', ?, 'Opening balance (backfill)', ?, ?, 'pending')
+      ''',
+        [
+          'ob-$cid',
+          c['business_id'],
+          cid,
+          createdAt.substring(0, 10),
+          ob > 0 ? ob : 0,
+          ob < 0 ? ob.abs() : 0,
+          cid,
+          'backfill_ob_$cid',
+          createdAt,
+        ],
+      );
+    }
 
-    await db.execute('''
-      CREATE TRIGGER trg_fine_deposits_immutable
-      BEFORE UPDATE ON fine_silver_deposits
-      WHEN NEW.id IS NOT OLD.id
-        OR NEW.business_id IS NOT OLD.business_id
-        OR NEW.deposit_number IS NOT OLD.deposit_number
-        OR NEW.customer_id IS NOT OLD.customer_id
-        OR NEW.ownership_mode IS NOT OLD.ownership_mode
-        OR NEW.gross_weight_mg IS NOT OLD.gross_weight_mg
-        OR NEW.declared_touch_x100 IS NOT OLD.declared_touch_x100
-        OR NEW.tested_touch_x100 IS NOT OLD.tested_touch_x100
-        OR NEW.applied_touch_x100 IS NOT OLD.applied_touch_x100
-        OR NEW.fine_weight_mg IS NOT OLD.fine_weight_mg
-        OR NEW.applied_rate_micro_inr_per_g IS NOT OLD.applied_rate_micro_inr_per_g
-        OR NEW.deduction_basis IS NOT OLD.deduction_basis
-        OR NEW.deduction_pct_x10000 IS NOT OLD.deduction_pct_x10000
-        OR NEW.gross_fine_value_paise IS NOT OLD.gross_fine_value_paise
-        OR NEW.deduction_amount_paise IS NOT OLD.deduction_amount_paise
-        OR NEW.accepted_fine_weight_mg IS NOT OLD.accepted_fine_weight_mg
-        OR NEW.accepted_value_paise IS NOT OLD.accepted_value_paise
-        OR NEW.created_at IS NOT OLD.created_at
-      BEGIN
-        SELECT RAISE(ABORT, 'fine_silver_deposits valuation snapshot is immutable');
-      END;
-    ''');
+    final invoices = await db.query(
+      'invoices',
+      columns: [
+        'id',
+        'business_id',
+        'customer_id',
+        'invoice_number',
+        'invoice_date',
+        'total_paise',
+        'status',
+        'created_at',
+        'cancelled_at',
+        'cancellation_reason',
+      ],
+      where: "status IN ('issued', 'cancelled')",
+    );
+    for (final inv in invoices) {
+      final invId = inv['id']! as String;
+      final total = inv['total_paise'] as int? ?? 0;
+      if (total > 0) {
+        await db.execute(
+          '''
+          INSERT OR IGNORE INTO ledger_entries (
+            id, business_id, customer_id, entry_date, entry_type,
+            debit_paise, credit_paise, source_type, source_id, description,
+            idempotency_key, created_at, sync_status
+          ) VALUES (?, ?, ?, ?, 'invoice_debit', ?, 0, 'invoice', ?, ?, ?, ?, 'pending')
+        ''',
+          [
+            'inv-d-$invId',
+            inv['business_id'],
+            inv['customer_id'],
+            inv['invoice_date'],
+            total,
+            invId,
+            'Invoice ${inv['invoice_number']} (backfill)',
+            'backfill_inv_$invId',
+            inv['created_at'],
+          ],
+        );
 
-    await db.execute('''
-      CREATE TRIGGER trg_fine_movements_no_delete
-      BEFORE DELETE ON fine_silver_movements
-      BEGIN
-        SELECT RAISE(ABORT, 'fine_silver_movements is append-only; use reversal entries');
-      END;
-    ''');
-
-    await db.execute('''
-      CREATE TRIGGER trg_fine_movements_immutable
-      BEFORE UPDATE ON fine_silver_movements
-      WHEN NEW.id IS NOT OLD.id
-        OR NEW.business_id IS NOT OLD.business_id
-        OR NEW.customer_id IS NOT OLD.customer_id
-        OR NEW.deposit_id IS NOT OLD.deposit_id
-        OR NEW.movement_date IS NOT OLD.movement_date
-        OR NEW.movement_type IS NOT OLD.movement_type
-        OR NEW.gross_weight_delta_mg IS NOT OLD.gross_weight_delta_mg
-        OR NEW.fine_weight_delta_mg IS NOT OLD.fine_weight_delta_mg
-        OR NEW.source_type IS NOT OLD.source_type
-        OR NEW.source_id IS NOT OLD.source_id
-        OR NEW.reversal_of_id IS NOT OLD.reversal_of_id
-        OR NEW.reason IS NOT OLD.reason
-        OR NEW.created_at IS NOT OLD.created_at
-      BEGIN
-        SELECT RAISE(ABORT, 'fine_silver_movements business columns are immutable');
-      END;
-    ''');
+        if (inv['status'] == 'cancelled') {
+          final cancelAt =
+              (inv['cancelled_at'] as String?) ??
+              (inv['created_at']! as String);
+          await db.execute(
+            '''
+            INSERT OR IGNORE INTO ledger_entries (
+              id, business_id, customer_id, entry_date, entry_type,
+              debit_paise, credit_paise, source_type, source_id, description,
+              reversal_of_id, idempotency_key, created_at, sync_status
+            ) VALUES (?, ?, ?, ?, 'reversal', 0, ?, 'invoice_cancellation', ?, ?, ?, ?, ?, 'pending')
+          ''',
+            [
+              'inv-c-$invId',
+              inv['business_id'],
+              inv['customer_id'],
+              cancelAt.substring(0, 10),
+              total,
+              invId,
+              'Cancelled ${inv['invoice_number']}: ${inv['cancellation_reason'] ?? 'backfill'}',
+              'inv-d-$invId',
+              'backfill_inv_cancel_$invId',
+              cancelAt,
+            ],
+          );
+        }
+      }
+    }
   }
 }

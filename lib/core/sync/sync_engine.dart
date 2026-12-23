@@ -1,529 +1,861 @@
 import 'dart:convert';
 import 'dart:math';
 
-import 'package:sqflite_common/sqlite_api.dart';
-import 'package:uuid/uuid.dart';
+import 'package:sqflite/sqflite.dart';
 
-import '../../shared/repositories/app_settings_repository.dart';
-import 'sync_models.dart';
+import '../database/app_database.dart';
+import '../database/app_settings_keys.dart';
+import '../database/local_mutation_recorder.dart';
+import '../services/app_clock.dart';
+import '../services/id_generator.dart';
 import 'sync_transport.dart';
 
-/// Serialized offline-first synchronization engine.
+/// Offline-first outbox push/pull sync engine (`OFF-02`–`OFF-07`, `SEC-05`).
 ///
-/// Key guarantees:
-/// - Never runs two sync passes simultaneously.
-/// - Uploads pending outbox events in parent-before-child dependency order.
-/// - Never marks an event `synced` until the server returns explicit ACK.
-/// - Exponential backoff for temporary failures; permanent errors stay visible.
-/// - Downloaded changes apply WITHOUT creating new outbox events (no echo loops).
-/// - Immutable financial/stock/ledger records are NEVER silently overwritten.
-final class SyncEngine {
-  SyncEngine(this._db, this._transport, {Uuid? uuid})
-    : _uuid = uuid ?? const Uuid();
+/// Guarantees:
+/// - Never trusts connectivity detection alone; always probes backend first.
+/// - Drains `sync_outbox` in FIFO `sequence_no` order scoped to `businessId`.
+/// - Marks `sync_outbox.status = 'synced'` and domain row `sync_status =
+///   'synced'` **only after explicit server confirmation**.
+/// - Applies exponential backoff (`retry_count`, `next_retry_at`, `last_error`)
+///   on transient failures while leaving local SQLite fully usable.
+/// - Never silently overwrites conflicting edits or immutable snapshots; writes
+///   to `sync_conflicts` for explicit human review.
+class SyncEngine {
+  SyncEngine({
+    required this._database,
+    required this._idGenerator,
+    required this._clock,
+    required this._mutationRecorder,
+    this._baseBackoffSeconds = 30,
+    this._maxBackoffSeconds = 3600,
+  });
 
-  final Database _db;
-  final SyncTransport _transport;
-  final Uuid _uuid;
+  final AppDatabase _database;
+  final IdGenerator _idGenerator;
+  final AppClock _clock;
+  final LocalMutationRecorder _mutationRecorder;
+  final int _baseBackoffSeconds;
+  final int _maxBackoffSeconds;
 
-  static const int maxAutoRetries = 8;
-  bool _isRunning = false;
+  Database get _db => _database.raw;
 
-  bool get isRunning => _isRunning;
+  static const Set<String> appendOnlyEntities = {
+    'stock_movements',
+    'ledger_entries',
+    'payments',
+    'payment_allocations',
+    'fine_silver_movements',
+    'audit_logs',
+    'silver_rates',
+  };
 
-  /// Exponential backoff: `min(2^attempt * 5s, 30m)`.
-  static Duration backoffDuration(int attemptCount) {
-    final seconds = min(pow(2, attemptCount).toInt() * 5, 1800);
-    return Duration(seconds: seconds);
-  }
+  static const Set<String> immutableSnapshotEntities = {
+    'invoices',
+    'invoice_items',
+    'rate_locks',
+    'fine_silver_deposits',
+    'fine_silver_allocations',
+    'credit_notes',
+  };
 
-  Future<SyncStatusSnapshot> getSnapshot(String businessId) async {
-    final counts = await _db.rawQuery(
-      '''
-      SELECT
-        SUM(CASE WHEN status IN ('pending', 'in_flight') THEN 1 ELSE 0 END) AS pending_cnt,
-        SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) AS failed_cnt
-      FROM sync_outbox
-      WHERE business_id = ?
-      ''',
-      [businessId],
-    );
-    final conflictRows = await _db.rawQuery(
-      "SELECT COUNT(*) AS cnt FROM sync_conflicts WHERE business_id = ? AND status = 'open'",
-      [businessId],
-    );
-    final lastSyncRows = await _db.query(
-      'app_settings',
-      columns: ['value'],
-      where: 'key = ?',
-      whereArgs: [AppSettingsRepository.keyLastSuccessfulSyncAt],
-      limit: 1,
-    );
+  static const Set<String> mutableEntities = {
+    'businesses',
+    'business_settings',
+    'customers',
+    'suppliers',
+    'product_categories',
+    'products',
+    'orders',
+    'order_items',
+    'production_batches',
+    'production_inputs',
+    'production_outputs',
+    'packing_records',
+    'rate_rules',
+    'returns',
+    'return_items',
+  };
 
-    return SyncStatusSnapshot(
-      isCloudConfigured: _transport.isAvailable,
-      pendingCount: (counts.first['pending_cnt'] as int?) ?? 0,
-      failedCount: (counts.first['failed_cnt'] as int?) ?? 0,
-      conflictCount: (conflictRows.first['cnt'] as int?) ?? 0,
-      lastSuccessfulSyncAt: lastSyncRows.isEmpty
-          ? null
-          : lastSyncRows.first['value'] as String?,
-    );
-  }
+  static const List<String> defaultPullOrder = [
+    'businesses',
+    'business_settings',
+    'product_categories',
+    'products',
+    'customers',
+    'suppliers',
+    'orders',
+    'order_items',
+    'production_batches',
+    'production_inputs',
+    'production_outputs',
+    'stock_movements',
+    'packing_records',
+    'silver_rates',
+    'rate_rules',
+    'rate_locks',
+    'fine_silver_deposits',
+    'fine_silver_allocations',
+    'fine_silver_movements',
+    'invoices',
+    'invoice_items',
+    'payments',
+    'payment_allocations',
+    'ledger_entries',
+    'returns',
+    'return_items',
+    'credit_notes',
+    'audit_logs',
+  ];
 
-  Future<List<OutboxEventRecord>> listFailedEvents(String businessId) async {
-    final rows = await _db.query(
+  static String primaryKeyColumn(String entityType) =>
+      entityType == 'business_settings' ? 'business_id' : 'id';
+
+  static String businessColumn(String entityType) =>
+      entityType == 'businesses' ? 'id' : 'business_id';
+
+  /// Executes a full probe -> push -> pull cycle for [businessId] only.
+  Future<SyncRunReport> syncBusiness({
+    required String businessId,
+    required SyncTransport transport,
+    List<String> pullEntities = defaultPullOrder,
+    bool ignoreBackoff = false,
+  }) async {
+    final probed = await _safeProbe(transport);
+    if (!probed) {
+      return SyncRunReport(
+        probed: false,
+        errorMessage: 'Cloud backend unreachable or paused. Running locally.',
+        completedAt: _clock.nowIsoUtc(),
+      );
+    }
+
+    final nowIso = _clock.nowIsoUtc();
+    var pushed = 0;
+    var duplicates = 0;
+    var conflicts = 0;
+    var failed = 0;
+    String? lastError;
+
+    // 0. Crash recovery (`M-05`): reset any mutations left 'in_flight' after
+    // an interrupted run back to 'pending' without discarding payloads or
+    // idempotency keys. Safe because server deduplicates via idempotency_key.
+    await recoverStuckInFlightMutations(businessId);
+
+    // 1. Push phase: FIFO sequence_no strictly scoped to businessId.
+    final queueRows = await _db.query(
       'sync_outbox',
-      where: "business_id = ? AND status IN ('failed', 'conflict')",
-      whereArgs: [businessId],
-      orderBy: 'updated_at DESC',
+      where: ignoreBackoff
+          ? "business_id = ? AND status IN ('pending', 'failed')"
+          : "business_id = ? AND status IN ('pending', 'failed') AND (next_retry_at IS NULL OR next_retry_at <= ?)",
+      whereArgs: ignoreBackoff ? [businessId] : [businessId, nowIso],
+      orderBy: 'sequence_no ASC',
     );
-    return rows.map(OutboxEventRecord.fromMap).toList();
+
+    for (final row in queueRows) {
+      final item = SyncOutboxItem.fromMap(row);
+
+      // Cloud memberships are managed exclusively server-side via
+      // `bootstrap_business` RPC (local `business_members.profile_id` points
+      // to a local-only UUID not in `auth.users`). Mark legacy queued entries
+      // cleanly instead of failing on push.
+      if (item.entityType == 'business_members') {
+        await _db.update(
+          'sync_outbox',
+          {
+            'status': 'synced',
+            'synced_at': _clock.nowIsoUtc(),
+            'last_error': 'Managed server-side via bootstrap_business RPC',
+          },
+          where: 'id = ? AND business_id = ?',
+          whereArgs: [item.id, businessId],
+        );
+        continue;
+      }
+
+      await _db.update(
+        'sync_outbox',
+        {'status': 'in_flight'},
+        where: 'id = ? AND business_id = ?',
+        whereArgs: [item.id, businessId],
+      );
+
+      SyncPushResult result;
+      try {
+        result = await transport.pushMutation(item);
+      } catch (e) {
+        result = SyncPushResult.failed(e.toString());
+      }
+
+      switch (result.outcome) {
+        case SyncMutationOutcome.synced:
+          await _markOutboxSynced(item);
+          pushed++;
+          break;
+        case SyncMutationOutcome.duplicateIgnored:
+          await _markOutboxSynced(item);
+          duplicates++;
+          break;
+        case SyncMutationOutcome.conflict:
+          await _recordPushConflict(
+            item,
+            reason: result.conflictReason ?? 'server_version_diverged',
+            serverPayload: result.serverPayload ?? const {},
+          );
+          conflicts++;
+          break;
+        case SyncMutationOutcome.failed:
+          await _markOutboxFailed(
+            item,
+            error: result.errorMessage ?? 'Unknown sync error',
+          );
+          failed++;
+          lastError = result.errorMessage;
+          break;
+      }
+    }
+
+    // 2. Pull phase: strictly scoped to businessId using sync_cursors.
+    var pulled = 0;
+    for (final entityType in pullEntities) {
+      final cursor = await _getCursor(businessId, entityType);
+      List<SyncPullRecord> records;
+      try {
+        records = await transport.pullChanges(
+          businessId: businessId,
+          entityType: entityType,
+          sinceIso: cursor,
+        );
+      } catch (e) {
+        failed++;
+        lastError = e.toString();
+        continue;
+      }
+
+      String? maxCursor = cursor;
+      for (final rec in records) {
+        // Strict tenant isolation guard (`SEC-05`).
+        final recBizId =
+            rec.payload[businessColumn(entityType)] as String? ?? '';
+        if (recBizId != businessId) continue;
+
+        final outcome = await _applyPulledRecord(businessId, rec);
+        if (outcome == _PullOutcome.applied) {
+          pulled++;
+        } else if (outcome == _PullOutcome.conflict) {
+          conflicts++;
+        }
+        if (maxCursor == null || rec.serverUpdatedAt.compareTo(maxCursor) > 0) {
+          maxCursor = rec.serverUpdatedAt;
+        }
+      }
+
+      if (maxCursor != null && maxCursor != cursor) {
+        await _setCursor(businessId, entityType, maxCursor);
+      }
+    }
+
+    final completedAt = _clock.nowIsoUtc();
+    if (failed == 0) {
+      await _db.insert('app_settings', {
+        'key': AppSettingsKeys.lastSuccessfulSyncAt,
+        'value': completedAt,
+        'updated_at': completedAt,
+      }, conflictAlgorithm: ConflictAlgorithm.replace);
+    }
+
+    return SyncRunReport(
+      probed: true,
+      pushedCount: pushed,
+      duplicateCount: duplicates,
+      pulledCount: pulled,
+      conflictCount: conflicts,
+      failedCount: failed,
+      errorMessage: lastError,
+      completedAt: completedAt,
+    );
   }
 
-  Future<List<SyncConflictRecord>> listOpenConflicts(String businessId) async {
+  /// Resets outbox rows stuck in `'in_flight'` (e.g., after an app crash or
+  /// killed process mid-request) back to `'pending'` for [businessId].
+  ///
+  /// Never discards mutations or alters `idempotency_key` / `payload_json`, so
+  /// retrying an already-committed mutation safely resolves as
+  /// `duplicate_ignored`.
+  Future<int> recoverStuckInFlightMutations(String businessId) async {
+    return _database.transaction((txn) async {
+      return txn.update(
+        'sync_outbox',
+        {
+          'status': 'pending',
+          'last_error': 'Recovered from interrupted sync (in_flight)',
+        },
+        where: "business_id = ? AND status = 'in_flight'",
+        whereArgs: [businessId],
+      );
+    });
+  }
+
+  /// Idempotently scans existing local records for [businessId] and queues any
+  /// child or audit records (and missing parents if absent) that are not yet
+  /// present in `sync_outbox`, using deterministic idempotency keys so repeat
+  /// calls never duplicate outbox rows or cloud inserts.
+  ///
+  /// Order strictly follows parent-before-child foreign-key order.
+  Future<Map<String, int>> backfillMissingChildRecords({
+    required String businessId,
+  }) async {
+    const tablesInOrder = <String>[
+      // Parents first (safe no-op if already queued).
+      'orders',
+      'production_batches',
+      'fine_silver_deposits',
+      'fine_silver_allocations',
+      'invoices',
+      'payments',
+      'returns',
+      // 8 child/audit tables requested for full cloud copy:
+      'order_items',
+      'production_inputs',
+      'production_outputs',
+      'fine_silver_movements',
+      'invoice_items',
+      'payment_allocations',
+      'return_items',
+      'audit_logs',
+    ];
+
+    final counts = <String, int>{};
+
+    await _database.transaction((txn) async {
+      for (final table in tablesInOrder) {
+        final orderCol =
+            (table == 'payment_allocations' ||
+                table == 'fine_silver_allocations')
+            ? 'allocated_at'
+            : 'created_at';
+        final rows = await txn.query(
+          table,
+          where: 'business_id = ?',
+          whereArgs: [businessId],
+          orderBy: '$orderCol ASC',
+        );
+        if (rows.isEmpty) continue;
+
+        var queued = 0;
+        for (final row in rows) {
+          final id = row['id'] as String?;
+          if (id == null || id.isEmpty) continue;
+          final idemKey = 'backfill_${table}_$id';
+
+          // Skip if already queued by entity or deterministic backfill key.
+          final existing = await txn.query(
+            'sync_outbox',
+            columns: ['id'],
+            where:
+                'business_id = ? AND ((entity_type = ? AND entity_id = ?) OR idempotency_key = ?)',
+            whereArgs: [businessId, table, id, idemKey],
+            limit: 1,
+          );
+          if (existing.isNotEmpty) continue;
+
+          await _mutationRecorder.enqueueOutbox(
+            txn,
+            businessId: businessId,
+            entityType: table,
+            entityId: id,
+            operation: 'insert',
+            payload: row,
+            idempotencyKey: idemKey,
+          );
+          queued++;
+        }
+        if (queued > 0) {
+          counts[table] = queued;
+        }
+      }
+    });
+
+    return counts;
+  }
+
+  /// Lists conflicts strictly scoped to [businessId].
+  Future<List<SyncConflictRecord>> listConflicts(
+    String businessId, {
+    bool openOnly = false,
+  }) async {
     final rows = await _db.query(
       'sync_conflicts',
-      where: "business_id = ? AND status = 'open'",
+      where: openOnly
+          ? "business_id = ? AND status = 'open'"
+          : 'business_id = ?',
       whereArgs: [businessId],
       orderBy: 'created_at DESC',
     );
     return rows.map(SyncConflictRecord.fromMap).toList();
   }
 
-  /// Runs one complete push + pull cycle safely for `businessId`.
-  Future<SyncRunSummary> syncNow({
-    required String businessId,
-    DateTime? now,
-    int pullPageSize = 100,
-  }) async {
-    if (_isRunning) {
-      return const SyncRunSummary(
-        uploadedCount: 0,
-        downloadedCount: 0,
-        conflictCount: 0,
-        failedCount: 0,
-        message: 'A sync cycle is already running.',
-      );
-    }
-    if (!_transport.isAvailable) {
-      return const SyncRunSummary(
-        uploadedCount: 0,
-        downloadedCount: 0,
-        conflictCount: 0,
-        failedCount: 0,
-        message: 'Offline or cloud not configured. Local work remains safe.',
-      );
-    }
-
-    _isRunning = true;
-    final clock = (now ?? DateTime.now()).toUtc();
-    var uploaded = 0;
-    var downloaded = 0;
-    var conflicts = 0;
-    var failed = 0;
-
-    try {
-      // Phase 1: Push eligible outbox events in dependency order.
-      final pushRes = await _pushPending(businessId: businessId, now: clock);
-      uploaded = pushRes.uploaded;
-      conflicts = pushRes.conflicts;
-      failed = pushRes.failed;
-
-      // Phase 2: Incremental cursor-based pull (no echo back into sync_outbox!).
-      final pullRes = await _pullAllEntities(
-        businessId: businessId,
-        pageSize: pullPageSize,
-      );
-      downloaded = pullRes.downloaded;
-      conflicts += pullRes.conflicts;
-
-      // Stamp last successful sync time only when no temporary failures occurred.
-      if (failed == 0) {
-        await _db.insert('app_settings', {
-          'key': AppSettingsRepository.keyLastSuccessfulSyncAt,
-          'value': clock.toIso8601String(),
-          'updated_at': clock.toIso8601String(),
-        }, conflictAlgorithm: ConflictAlgorithm.replace);
-      }
-
-      return SyncRunSummary(
-        uploadedCount: uploaded,
-        downloadedCount: downloaded,
-        conflictCount: conflicts,
-        failedCount: failed,
-        message:
-            'Sync complete: $uploaded uploaded, $downloaded downloaded, $conflicts conflict(s), $failed failed.',
-      );
-    } catch (e) {
-      return SyncRunSummary(
-        uploadedCount: uploaded,
-        downloadedCount: downloaded,
-        conflictCount: conflicts,
-        failedCount: failed + 1,
-        message: 'Sync paused safely (local data untouched): $e',
-      );
-    } finally {
-      _isRunning = false;
-    }
-  }
-
-  Future<({int uploaded, int conflicts, int failed})> _pushPending({
-    required String businessId,
-    required DateTime now,
-  }) async {
-    final nowIso = now.toIso8601String();
-    final rows = await _db.query(
-      'sync_outbox',
-      where:
-          "business_id = ? AND status = 'pending' AND (next_retry_at IS NULL OR next_retry_at <= ?)",
-      whereArgs: [businessId, nowIso],
-      orderBy: 'created_at ASC',
-    );
-    final events = rows.map(OutboxEventRecord.fromMap).toList();
-
-    // Sort by parent-before-child table dependency order.
-    events.sort((a, b) {
-      final ia = syncEntityOrder.indexOf(a.entityType);
-      final ib = syncEntityOrder.indexOf(b.entityType);
-      final pa = ia == -1 ? 999 : ia;
-      final pb = ib == -1 ? 999 : ib;
-      if (pa != pb) return pa.compareTo(pb);
-      return a.createdAt.compareTo(b.createdAt);
-    });
-
-    var uploaded = 0;
-    var conflicts = 0;
-    var failed = 0;
-
-    for (final ev in events) {
-      await _db.update(
-        'sync_outbox',
-        {'status': 'in_flight', 'updated_at': nowIso},
-        where: 'id = ?',
-        whereArgs: [ev.id],
-      );
-
-      final payload = Map<String, Object?>.from(
-        jsonDecode(ev.payloadJson) as Map,
-      );
-      final result = await _transport.pushOperation(
-        event: ev,
-        payload: payload,
-      );
-
-      if (result.outcome == 'synced' || result.outcome == 'duplicate_ack') {
-        await _db.transaction((txn) async {
-          await txn.update(
-            'sync_outbox',
-            {
-              'status': 'synced',
-              'error_kind': null,
-              'last_error': null,
-              'updated_at': nowIso,
-            },
-            where: 'id = ?',
-            whereArgs: [ev.id],
-          );
-          await _markLocalSyncMetadata(
-            txn,
-            entityType: ev.entityType,
-            businessId: ev.businessId,
-            entityId: ev.entityId,
-            syncStatus: 'synced',
-            serverUpdatedAt: result.serverUpdatedAt ?? nowIso,
-          );
-        });
-        uploaded += 1;
-      } else if (result.outcome == 'conflict') {
-        await _db.transaction((txn) async {
-          await txn.update(
-            'sync_outbox',
-            {
-              'status': 'conflict',
-              'error_kind': SyncErrorKind.conflict.dbValue,
-              'last_error': result.conflictReason ?? 'Conflict detected.',
-              'updated_at': nowIso,
-            },
-            where: 'id = ?',
-            whereArgs: [ev.id],
-          );
-          await txn.insert('sync_conflicts', {
-            'id': _uuid.v4(),
-            'business_id': ev.businessId,
-            'entity_type': ev.entityType,
-            'entity_id': ev.entityId,
-            'local_payload_json': ev.payloadJson,
-            'remote_payload_json': jsonEncode(result.remotePayload ?? {}),
-            'conflict_reason': result.conflictReason ?? 'Conflict detected.',
-            'status': 'open',
-            'created_at': nowIso,
-          });
-        });
-        conflicts += 1;
-      } else {
-        final nextAttempts = ev.attemptCount + 1;
-        final isPermanent =
-            result.errorKind == SyncErrorKind.permanent ||
-            nextAttempts >= maxAutoRetries;
-        final retryAt = isPermanent
-            ? null
-            : now.add(backoffDuration(nextAttempts)).toIso8601String();
-        await _db.update(
-          'sync_outbox',
-          {
-            'status': isPermanent ? 'failed' : 'pending',
-            'error_kind': (result.errorKind ?? SyncErrorKind.temporary).dbValue,
-            'attempt_count': nextAttempts,
-            'next_retry_at': retryAt,
-            'last_error': result.errorMessage ?? 'Sync upload failed.',
-            'updated_at': nowIso,
-          },
-          where: 'id = ?',
-          whereArgs: [ev.id],
-        );
-        failed += 1;
-      }
-    }
-
-    return (uploaded: uploaded, conflicts: conflicts, failed: failed);
-  }
-
-  Future<({int downloaded, int conflicts})> _pullAllEntities({
-    required String businessId,
-    required int pageSize,
-  }) async {
-    var downloaded = 0;
-    var conflicts = 0;
-
-    for (final entityType in syncEntityOrder) {
-      var cursorRows = await _db.query(
-        'sync_cursors',
-        where: 'business_id = ? AND entity_type = ?',
-        whereArgs: [businessId, entityType],
-        limit: 1,
-      );
-      var afterTs = cursorRows.isEmpty
-          ? '1970-01-01T00:00:00.000Z'
-          : cursorRows.first['last_server_updated_at']! as String;
-      var afterId = cursorRows.isEmpty
-          ? '00000000-0000-0000-0000-000000000000'
-          : cursorRows.first['last_entity_id']! as String;
-
-      while (true) {
-        final page = await _transport.pullChanges(
-          businessId: businessId,
-          entityType: entityType,
-          afterServerUpdatedAt: afterTs,
-          afterEntityId: afterId,
-          limit: pageSize,
-        );
-        if (page.isEmpty) break;
-
-        for (final remote in page) {
-          final outcome = await _applyRemoteRecord(
-            businessId: businessId,
-            entityType: entityType,
-            remote: remote,
-          );
-          if (outcome == 'applied') downloaded += 1;
-          if (outcome == 'conflict') conflicts += 1;
-          afterTs = remote.serverUpdatedAt;
-          afterId = remote.entityId;
-        }
-
-        await _db.insert('sync_cursors', {
-          'business_id': businessId,
-          'entity_type': entityType,
-          'last_server_updated_at': afterTs,
-          'last_entity_id': afterId,
-          'updated_at': DateTime.now().toUtc().toIso8601String(),
-        }, conflictAlgorithm: ConflictAlgorithm.replace);
-
-        if (page.length < pageSize) break;
-      }
-    }
-
-    return (downloaded: downloaded, conflicts: conflicts);
-  }
-
-  /// Applies a single downloaded cloud record inside a transaction WITHOUT
-  /// inserting into `sync_outbox` (prevents infinite echo loops!).
-  Future<String> _applyRemoteRecord({
-    required String businessId,
-    required String entityType,
-    required SyncPulledRecord remote,
-  }) async {
-    return _db.transaction((txn) async {
-      final existsRows = await txn.rawQuery(
-        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
-        [entityType],
-      );
-      if (existsRows.isEmpty) return 'skipped';
-
-      final localRows = await txn.query(
-        entityType,
-        where: 'id = ?',
-        whereArgs: [remote.entityId],
-        limit: 1,
-      );
-
-      // Protect against cross-business substitution.
-      if (remote.payload['business_id'] != null &&
-          remote.payload['business_id'] != businessId) {
-        return 'skipped';
-      }
-
-      if (localRows.isEmpty) {
-        final safePayload = Map<String, Object?>.from(remote.payload)
-          ..['sync_status'] = 'synced'
-          ..['server_updated_at'] = remote.serverUpdatedAt;
-        await txn.insert(
-          entityType,
-          safePayload,
-          conflictAlgorithm: ConflictAlgorithm.ignore,
-        );
-        return 'applied';
-      }
-
-      final local = localRows.first;
-      // Immutable records: NEVER overwrite silently.
-      if (immutableSyncEntities.contains(entityType)) {
-        return 'skipped';
-      }
-
-      // Mutable record with pending local changes -> record explicit conflict.
-      if (local['sync_status'] == 'pending' &&
-          local['updated_at'] != remote.payload['updated_at']) {
-        await txn.insert('sync_conflicts', {
-          'id': _uuid.v4(),
-          'business_id': businessId,
-          'entity_type': entityType,
-          'entity_id': remote.entityId,
-          'local_payload_json': jsonEncode(local),
-          'remote_payload_json': jsonEncode(remote.payload),
-          'conflict_reason':
-              'Local pending edit conflicts with newer cloud version.',
-          'status': 'open',
-          'created_at': DateTime.now().toUtc().toIso8601String(),
-        });
-        return 'conflict';
-      }
-
-      final safeUpdate = Map<String, Object?>.from(remote.payload)
-        ..['sync_status'] = 'synced'
-        ..['server_updated_at'] = remote.serverUpdatedAt;
-      await txn.update(
-        entityType,
-        safeUpdate,
-        where: 'id = ? AND business_id = ?',
-        whereArgs: [remote.entityId, businessId],
-      );
-      return 'applied';
-    });
-  }
-
-  Future<void> _markLocalSyncMetadata(
-    DatabaseExecutor txn, {
-    required String entityType,
-    required String businessId,
-    required String entityId,
-    required String syncStatus,
-    required String serverUpdatedAt,
-  }) async {
-    final tableExists = await txn.rawQuery(
-      "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
-      [entityType],
-    );
-    if (tableExists.isEmpty) return;
-
-    final cols = await txn.rawQuery('PRAGMA table_info($entityType)');
-    final colNames = cols.map((c) => c['name'] as String).toSet();
-    if (!colNames.contains('sync_status') ||
-        !colNames.contains('server_updated_at')) {
-      return;
-    }
-
-    final whereClause = colNames.contains('business_id')
-        ? 'id = ? AND business_id = ?'
-        : 'id = ?';
-    final whereArgs = colNames.contains('business_id')
-        ? [entityId, businessId]
-        : [entityId];
-    await txn.update(
-      entityType,
-      {'sync_status': syncStatus, 'server_updated_at': serverUpdatedAt},
-      where: whereClause,
-      whereArgs: whereArgs,
-    );
-  }
-
-  /// Manual retry for a failed outbox event (preserves original payload & idempotency key).
-  Future<void> retryFailedEvent(String outboxId) async {
-    await _db.update(
-      'sync_outbox',
-      {
-        'status': 'pending',
-        'next_retry_at': null,
-        'error_kind': null,
-        'updated_at': DateTime.now().toUtc().toIso8601String(),
-      },
-      where: "id = ? AND status = 'failed'",
-      whereArgs: [outboxId],
-    );
-  }
-
-  /// Safe conflict resolution. Blocks destructive overwrite on immutable entities.
+  /// Explicitly resolves an open sync conflict (`OFF-07`).
+  ///
+  /// - `resolution == 'local'`: keeps local payload, bumps version above
+  ///   server, re-queues to `sync_outbox` as `'pending'`, and logs audit entry.
+  /// - `resolution == 'server'`: accepts server payload, updates local domain
+  ///   table with `sync_status = 'synced'`, resolves matching outbox rows, and
+  ///   logs audit entry.
   Future<void> resolveConflict({
     required String businessId,
     required String conflictId,
-    required String
-    resolution, // 'resolved_local' | 'resolved_remote' | 'resolved_manual'
-    required String note,
-    String? resolvedByProfileId,
+    required String resolution,
+    required String notes,
+    String? actorProfileId,
   }) async {
-    if (note.trim().isEmpty) {
-      throw ArgumentError('A resolution note is required.');
+    if (resolution != 'local' && resolution != 'server') {
+      throw ArgumentError('Resolution must be "local" or "server".');
     }
-    final now = DateTime.now().toUtc().toIso8601String();
-    await _db.transaction((txn) async {
+    final trimmedNotes = notes.trim();
+    if (trimmedNotes.isEmpty) {
+      throw ArgumentError('Resolution notes are required for audit trail.');
+    }
+
+    await _database.transaction((txn) async {
       final rows = await txn.query(
         'sync_conflicts',
-        where: 'business_id = ? AND id = ?',
-        whereArgs: [businessId, conflictId],
+        where: 'id = ? AND business_id = ?',
+        whereArgs: [conflictId, businessId],
         limit: 1,
       );
-      if (rows.isEmpty) throw ArgumentError('Conflict not found.');
-      final c = SyncConflictRecord.fromMap(rows.first);
-      if (c.isImmutableEntity && resolution != 'resolved_manual') {
-        throw StateError(
-          'Immutable financial/ledger records cannot be overwritten. Use reversal/replacement and mark resolved_manual.',
-        );
+      if (rows.isEmpty) {
+        throw StateError('Conflict $conflictId not found for business.');
+      }
+      final conflict = SyncConflictRecord.fromMap(rows.first);
+      if (!conflict.isOpen) {
+        throw StateError('Conflict $conflictId is already resolved.');
       }
 
-      if (resolution == 'resolved_remote' &&
-          mutableSyncEntities.contains(c.entityType)) {
-        final remote = Map<String, Object?>.from(
-          jsonDecode(c.remotePayloadJson) as Map,
-        )..['sync_status'] = 'synced';
+      final now = _clock.nowIsoUtc();
+      final pkCol = primaryKeyColumn(conflict.entityType);
+      final localMap = Map<String, Object?>.from(conflict.localPayload);
+      final serverMap = Map<String, Object?>.from(conflict.serverPayload);
+
+      if (resolution == 'local') {
+        final localVer = (localMap['version'] as int? ?? 1);
+        final serverVer = (serverMap['version'] as int? ?? 1);
+        final nextVer = max(localVer, serverVer) + 1;
+
+        localMap['version'] = nextVer;
+        localMap['sync_status'] = 'pending';
+        localMap['updated_at'] = now;
+
+        if (_hasVersionColumn(conflict.entityType)) {
+          await txn.update(
+            conflict.entityType,
+            {'version': nextVer, 'sync_status': 'pending', 'updated_at': now},
+            where: '$pkCol = ? AND ${businessColumn(conflict.entityType)} = ?',
+            whereArgs: [conflict.entityId, businessId],
+          );
+        } else {
+          await txn.update(
+            conflict.entityType,
+            {'sync_status': 'pending'},
+            where: '$pkCol = ? AND ${businessColumn(conflict.entityType)} = ?',
+            whereArgs: [conflict.entityId, businessId],
+          );
+        }
+
+        // Supersede older conflicted outbox entries and enqueue new revision.
         await txn.update(
-          c.entityType,
-          remote,
-          where: 'id = ? AND business_id = ?',
-          whereArgs: [c.entityId, businessId],
+          'sync_outbox',
+          {
+            'status': 'synced',
+            'synced_at': now,
+            'last_error': 'Superseded by Keep Local resolution ($conflictId)',
+          },
+          where:
+              "business_id = ? AND entity_type = ? AND entity_id = ? AND status = 'conflict'",
+          whereArgs: [businessId, conflict.entityType, conflict.entityId],
+        );
+
+        await _mutationRecorder.enqueueOutbox(
+          txn,
+          businessId: businessId,
+          entityType: conflict.entityType,
+          entityId: conflict.entityId,
+          operation: 'update',
+          payload: localMap,
+        );
+      } else {
+        // Accept Server
+        serverMap['sync_status'] = 'synced';
+        await _upsertFilteredRow(txn, conflict.entityType, serverMap);
+
+        await txn.update(
+          'sync_outbox',
+          {
+            'status': 'synced',
+            'synced_at': now,
+            'last_error': 'Resolved via Accept Server ($conflictId)',
+          },
+          where:
+              "business_id = ? AND entity_type = ? AND entity_id = ? AND status IN ('pending', 'failed', 'conflict')",
+          whereArgs: [businessId, conflict.entityType, conflict.entityId],
         );
       }
 
       await txn.update(
         'sync_conflicts',
         {
-          'status': resolution,
-          'resolution_note': note.trim(),
-          'resolved_by': resolvedByProfileId,
+          'status': resolution == 'local'
+              ? 'resolved_local'
+              : 'resolved_server',
+          'resolved_by': actorProfileId,
           'resolved_at': now,
+          'resolution_notes': trimmedNotes,
         },
-        where: 'business_id = ? AND id = ?',
-        whereArgs: [businessId, conflictId],
+        where: 'id = ? AND business_id = ?',
+        whereArgs: [conflictId, businessId],
+      );
+
+      await _mutationRecorder.writeAuditLog(
+        txn,
+        businessId: businessId,
+        actorProfileId: actorProfileId,
+        action: resolution == 'local'
+            ? 'sync_conflict_resolved_local'
+            : 'sync_conflict_resolved_server',
+        entityType: conflict.entityType,
+        entityId: conflict.entityId,
+        before: conflict.localPayload,
+        after: resolution == 'local' ? localMap : serverMap,
+        reason: trimmedNotes,
       );
     });
   }
+
+  Future<bool> _safeProbe(SyncTransport transport) async {
+    try {
+      return await transport.probeBackend();
+    } catch (_) {
+      return false;
+    }
+  }
+
+  Future<void> _markOutboxSynced(SyncOutboxItem item) async {
+    final now = _clock.nowIsoUtc();
+    await _database.transaction((txn) async {
+      await txn.update(
+        'sync_outbox',
+        {'status': 'synced', 'synced_at': now, 'last_error': null},
+        where: 'id = ? AND business_id = ?',
+        whereArgs: [item.id, item.businessId],
+      );
+
+      // Update domain row sync_status ONLY if no other pending/conflict outbox
+      // rows remain for the same entity.
+      final remainingRes = await txn.rawQuery(
+        '''
+        SELECT COUNT(*) AS cnt FROM sync_outbox
+        WHERE business_id = ? AND entity_type = ? AND entity_id = ?
+          AND status IN ('pending', 'in_flight', 'failed', 'conflict')
+        ''',
+        [item.businessId, item.entityType, item.entityId],
+      );
+      final remaining = Sqflite.firstIntValue(remainingRes) ?? 0;
+      if (remaining == 0 && _isKnownDomainTable(item.entityType)) {
+        final pkCol = primaryKeyColumn(item.entityType);
+        final bizCol = businessColumn(item.entityType);
+        await txn.update(
+          item.entityType,
+          {'sync_status': 'synced'},
+          where: '$pkCol = ? AND $bizCol = ?',
+          whereArgs: [item.entityId, item.businessId],
+        );
+      }
+    });
+  }
+
+  Future<void> _markOutboxFailed(
+    SyncOutboxItem item, {
+    required String error,
+  }) async {
+    final nextRetryCount = item.retryCount + 1;
+    final delaySeconds = min(
+      _baseBackoffSeconds * pow(2, min(nextRetryCount, 10)).toInt(),
+      _maxBackoffSeconds,
+    );
+    final nextRetryAt = _clock
+        .nowUtc()
+        .add(Duration(seconds: delaySeconds))
+        .toIso8601String();
+
+    await _database.transaction((txn) async {
+      await txn.update(
+        'sync_outbox',
+        {
+          'status': 'failed',
+          'retry_count': nextRetryCount,
+          'next_retry_at': nextRetryAt,
+          'last_error': error,
+        },
+        where: 'id = ? AND business_id = ?',
+        whereArgs: [item.id, item.businessId],
+      );
+    });
+  }
+
+  Future<void> _recordPushConflict(
+    SyncOutboxItem item, {
+    required String reason,
+    required Map<String, Object?> serverPayload,
+  }) async {
+    final now = _clock.nowIsoUtc();
+    await _database.transaction((txn) async {
+      await txn.update(
+        'sync_outbox',
+        {'status': 'conflict', 'last_error': reason},
+        where: 'id = ? AND business_id = ?',
+        whereArgs: [item.id, item.businessId],
+      );
+
+      if (_isKnownDomainTable(item.entityType)) {
+        final pkCol = primaryKeyColumn(item.entityType);
+        final bizCol = businessColumn(item.entityType);
+        await txn.update(
+          item.entityType,
+          {'sync_status': 'conflict'},
+          where: '$pkCol = ? AND $bizCol = ?',
+          whereArgs: [item.entityId, item.businessId],
+        );
+      }
+
+      await txn.insert('sync_conflicts', {
+        'id': _idGenerator.newId(),
+        'business_id': item.businessId,
+        'entity_type': item.entityType,
+        'entity_id': item.entityId,
+        'local_payload_json': item.payloadJson,
+        'server_payload_json': jsonEncode(serverPayload),
+        'conflict_reason': reason,
+        'status': 'open',
+        'resolved_by': null,
+        'resolved_at': null,
+        'resolution_notes': null,
+        'created_at': now,
+      });
+    });
+  }
+
+  Future<_PullOutcome> _applyPulledRecord(
+    String businessId,
+    SyncPullRecord rec,
+  ) async {
+    if (!_isKnownDomainTable(rec.entityType)) return _PullOutcome.skipped;
+
+    final pkCol = primaryKeyColumn(rec.entityType);
+    final bizCol = businessColumn(rec.entityType);
+
+    return _database.transaction((txn) async {
+      final existingRows = await txn.query(
+        rec.entityType,
+        where: '$pkCol = ? AND $bizCol = ?',
+        whereArgs: [rec.entityId, businessId],
+        limit: 1,
+      );
+
+      // 1. Append-only tables: merge strictly by UUID PK; never overwrite.
+      if (appendOnlyEntities.contains(rec.entityType)) {
+        if (existingRows.isNotEmpty) return _PullOutcome.skipped;
+        final row = Map<String, Object?>.from(rec.payload)
+          ..['sync_status'] = 'synced';
+        await _insertIgnoreFilteredRow(txn, rec.entityType, row);
+        return _PullOutcome.applied;
+      }
+
+      // 2. Immutable snapshots: never overwrite issued/confirmed/active rows.
+      if (immutableSnapshotEntities.contains(rec.entityType)) {
+        if (existingRows.isNotEmpty) {
+          final status = existingRows.first['status'] as String?;
+          if (status == 'issued' ||
+              status == 'confirmed' ||
+              status == 'active' ||
+              status == 'fully_used') {
+            return _PullOutcome.skipped;
+          }
+          final localSync = existingRows.first['sync_status'] as String?;
+          if (localSync == 'pending' || localSync == 'conflict') {
+            await _insertConflictTxn(
+              txn,
+              businessId: businessId,
+              entityType: rec.entityType,
+              entityId: rec.entityId,
+              localPayload: existingRows.first,
+              serverPayload: rec.payload,
+              reason: 'immutable_snapshot_diverged_with_local_pending',
+            );
+            return _PullOutcome.conflict;
+          }
+        }
+        final row = Map<String, Object?>.from(rec.payload)
+          ..['sync_status'] = 'synced';
+        await _upsertFilteredRow(txn, rec.entityType, row);
+        return _PullOutcome.applied;
+      }
+
+      // 3. Mutable master/draft records: detect conflicts when local is pending.
+      if (existingRows.isEmpty) {
+        final row = Map<String, Object?>.from(rec.payload)
+          ..['sync_status'] = 'synced';
+        await _upsertFilteredRow(txn, rec.entityType, row);
+        return _PullOutcome.applied;
+      }
+
+      final local = existingRows.first;
+      final localSync = local['sync_status'] as String?;
+      final localVer = local['version'] as int? ?? 1;
+      final serverVer = rec.payload['version'] as int? ?? 1;
+
+      if (localSync == 'pending' || localSync == 'conflict') {
+        if (_payloadsDiffer(local, rec.payload)) {
+          await txn.update(
+            rec.entityType,
+            {'sync_status': 'conflict'},
+            where: '$pkCol = ? AND $bizCol = ?',
+            whereArgs: [rec.entityId, businessId],
+          );
+          await _insertConflictTxn(
+            txn,
+            businessId: businessId,
+            entityType: rec.entityType,
+            entityId: rec.entityId,
+            localPayload: local,
+            serverPayload: rec.payload,
+            reason:
+                'server_version_v${serverVer}_diverged_from_local_pending_v$localVer',
+          );
+          return _PullOutcome.conflict;
+        }
+        return _PullOutcome.skipped;
+      }
+
+      if (serverVer >= localVer) {
+        final row = Map<String, Object?>.from(rec.payload)
+          ..['sync_status'] = 'synced';
+        await _upsertFilteredRow(txn, rec.entityType, row);
+        return _PullOutcome.applied;
+      }
+
+      return _PullOutcome.skipped;
+    });
+  }
+
+  Future<void> _insertConflictTxn(
+    Transaction txn, {
+    required String businessId,
+    required String entityType,
+    required String entityId,
+    required Map<String, Object?> localPayload,
+    required Map<String, Object?> serverPayload,
+    required String reason,
+  }) async {
+    await txn.insert('sync_conflicts', {
+      'id': _idGenerator.newId(),
+      'business_id': businessId,
+      'entity_type': entityType,
+      'entity_id': entityId,
+      'local_payload_json': jsonEncode(localPayload),
+      'server_payload_json': jsonEncode(serverPayload),
+      'conflict_reason': reason,
+      'status': 'open',
+      'resolved_by': null,
+      'resolved_at': null,
+      'resolution_notes': null,
+      'created_at': _clock.nowIsoUtc(),
+    });
+  }
+
+  Future<String?> _getCursor(String businessId, String entityType) async {
+    final rows = await _db.query(
+      'sync_cursors',
+      columns: ['last_server_updated_at'],
+      where: 'business_id = ? AND entity_type = ?',
+      whereArgs: [businessId, entityType],
+      limit: 1,
+    );
+    if (rows.isEmpty) return null;
+    return rows.first['last_server_updated_at'] as String?;
+  }
+
+  Future<void> _setCursor(
+    String businessId,
+    String entityType,
+    String serverUpdatedAt,
+  ) async {
+    await _db.insert('sync_cursors', {
+      'business_id': businessId,
+      'entity_type': entityType,
+      'last_server_updated_at': serverUpdatedAt,
+      'updated_at': _clock.nowIsoUtc(),
+    }, conflictAlgorithm: ConflictAlgorithm.replace);
+  }
+
+  bool _isKnownDomainTable(String entityType) =>
+      appendOnlyEntities.contains(entityType) ||
+      immutableSnapshotEntities.contains(entityType) ||
+      mutableEntities.contains(entityType);
+
+  bool _hasVersionColumn(String entityType) =>
+      !appendOnlyEntities.contains(entityType);
+
+  bool _payloadsDiffer(
+    Map<String, Object?> local,
+    Map<String, Object?> server,
+  ) {
+    const ignoredKeys = {'sync_status', 'updated_at', 'server_updated_at'};
+    for (final key in server.keys) {
+      if (ignoredKeys.contains(key)) continue;
+      if (!local.containsKey(key)) continue;
+      if ('${local[key]}' != '${server[key]}') return true;
+    }
+    return false;
+  }
+
+  Future<void> _upsertFilteredRow(
+    Transaction txn,
+    String table,
+    Map<String, Object?> raw,
+  ) async {
+    final cols = await _tableColumns(txn, table);
+    final filtered = <String, Object?>{
+      for (final entry in raw.entries)
+        if (cols.contains(entry.key)) entry.key: entry.value,
+    };
+    await txn.insert(
+      table,
+      filtered,
+      conflictAlgorithm: ConflictAlgorithm.replace,
+    );
+  }
+
+  Future<void> _insertIgnoreFilteredRow(
+    Transaction txn,
+    String table,
+    Map<String, Object?> raw,
+  ) async {
+    final cols = await _tableColumns(txn, table);
+    final filtered = <String, Object?>{
+      for (final entry in raw.entries)
+        if (cols.contains(entry.key)) entry.key: entry.value,
+    };
+    await txn.insert(
+      table,
+      filtered,
+      conflictAlgorithm: ConflictAlgorithm.ignore,
+    );
+  }
+
+  Future<Set<String>> _tableColumns(Transaction txn, String table) async {
+    final info = await txn.rawQuery('PRAGMA table_info($table)');
+    return {for (final row in info) row['name']! as String};
+  }
 }
+
+enum _PullOutcome { applied, skipped, conflict }

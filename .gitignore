@@ -44,13 +44,25 @@ app.*.map.json
 /android/app/profile
 /android/app/release
 
-# Local environment / secret files (never commit real keys)
+# Local databases, WAL/SHM, and backups
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+*.sqlite*
+*-wal
+*-shm
+/backups/
+*.bak
+*.backup
+
+# Environment and secrets
 .env
 .env.*
-!.env.example
 *.env
-
-# Android release signing credentials (never commit)
-android/key.properties
+!*.env.example
+secrets.json
 *.jks
 *.keystore
+key.properties

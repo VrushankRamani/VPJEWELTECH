@@ -2,467 +2,141 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../app/theme/app_theme.dart';
-import '../../../core/providers/core_providers.dart';
-import '../../../core/widgets/status_widgets.dart';
-import '../../../shared/models/precision_values.dart';
-import '../../../shared/repositories/app_settings_repository.dart';
+import '../../../core/utils/formatters.dart';
+import '../../../core/utils/precision.dart';
+import '../../../core/utils/validators.dart';
+import '../../../shared/models/customer.dart';
+import '../../../shared/models/finance.dart';
+import '../../../shared/models/invoice.dart';
 import '../../billing/application/billing_providers.dart';
-import '../../billing/domain/billing_models.dart';
+import '../../business_setup/application/business_providers.dart';
 import '../../customers/application/customer_providers.dart';
-import '../../customers/domain/customer_models.dart';
+import '../../ledger/application/ledger_providers.dart';
 import '../application/payment_providers.dart';
-import '../domain/payment_models.dart';
+import '../data/sqlite_payment_repository.dart';
 
-class PaymentsScreen extends ConsumerStatefulWidget {
+class PaymentsScreen extends ConsumerWidget {
   const PaymentsScreen({super.key});
 
   @override
-  ConsumerState<PaymentsScreen> createState() => _PaymentsScreenState();
-}
-
-class _PaymentsScreenState extends ConsumerState<PaymentsScreen> {
-  final _searchCtrl = TextEditingController();
-  String _search = '';
-
-  @override
-  void dispose() {
-    _searchCtrl.dispose();
-    super.dispose();
-  }
-
-  Future<void> _openRecordPaymentDialog(BuildContext context) async {
-    final active = await ref.read(activeBusinessProvider.future);
-    if (active == null) return;
-    final customers = await ref
-        .read(customerRepositoryProvider)
-        .listCustomers(
-          businessId: active.business.id,
-          statusFilter: CustomerStatusFilter.active,
-        );
-    if (!context.mounted) return;
-    if (customers.isEmpty) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text('Add a customer before recording payments.'),
-        ),
-      );
-      return;
-    }
-
-    var selectedCustomerId = customers.first.id;
-    var method = PaymentMethod.bankTransfer;
-    final amountCtrl = TextEditingController();
-    final refCtrl = TextEditingController();
-    final notesCtrl = TextEditingController();
-    var openInvoices = <InvoiceRecord>[];
-    final allocCtrls = <String, TextEditingController>{};
-    String? error;
-
-    Future<void> loadInvoices(
-      String customerId,
-      void Function(void Function()) setDialogState,
-    ) async {
-      final list = await ref
-          .read(billingRepositoryProvider)
-          .listInvoices(businessId: active.business.id, customerId: customerId);
-      final open = list
-          .where((i) => i.status.isOpenForPayment && i.balanceDuePaise > 0)
-          .toList();
-      for (final c in allocCtrls.values) {
-        c.dispose();
-      }
-      allocCtrls.clear();
-      for (final inv in open) {
-        allocCtrls[inv.id] = TextEditingController();
-      }
-      setDialogState(() => openInvoices = open);
-    }
-
-    await showDialog<void>(
-      context: context,
-      builder: (dialogContext) => StatefulBuilder(
-        builder: (context, setDialogState) {
-          if (allocCtrls.isEmpty && openInvoices.isEmpty) {
-            Future.microtask(
-              () => loadInvoices(selectedCustomerId, setDialogState),
-            );
-          }
-          return AlertDialog(
-            title: const Text('Record Customer Payment'),
-            content: SizedBox(
-              width: 480,
-              child: SingleChildScrollView(
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    if (error != null) ...[
-                      Text(
-                        error!,
-                        style: const TextStyle(color: AppTheme.dangerColor),
-                      ),
-                      const SizedBox(height: 8),
-                    ],
-                    DropdownButtonFormField<String>(
-                      isExpanded: true,
-                      initialValue: selectedCustomerId,
-                      decoration: const InputDecoration(
-                        labelText: 'Customer *',
-                      ),
-                      items: [
-                        for (final c in customers)
-                          DropdownMenuItem(
-                            value: c.id,
-                            child: Text(
-                              c.name,
-                              overflow: TextOverflow.ellipsis,
-                            ),
-                          ),
-                      ],
-                      onChanged: (v) {
-                        if (v != null) {
-                          setDialogState(() => selectedCustomerId = v);
-                          loadInvoices(v, setDialogState);
-                        }
-                      },
-                    ),
-                    const SizedBox(height: 10),
-                    TextField(
-                      controller: amountCtrl,
-                      keyboardType: const TextInputType.numberWithOptions(
-                        decimal: true,
-                      ),
-                      decoration: const InputDecoration(
-                        labelText: 'Amount Received (₹) *',
-                      ),
-                    ),
-                    const SizedBox(height: 10),
-                    DropdownButtonFormField<PaymentMethod>(
-                      isExpanded: true,
-                      initialValue: method,
-                      decoration: const InputDecoration(
-                        labelText: 'Payment Method',
-                      ),
-                      items: [
-                        for (final m in PaymentMethod.values)
-                          DropdownMenuItem(value: m, child: Text(m.label)),
-                      ],
-                      onChanged: (v) {
-                        if (v != null) setDialogState(() => method = v);
-                      },
-                    ),
-                    const SizedBox(height: 10),
-                    TextField(
-                      controller: refCtrl,
-                      decoration: const InputDecoration(
-                        labelText: 'Reference # / UTR / Cheque #',
-                      ),
-                    ),
-                    const SizedBox(height: 10),
-                    TextField(
-                      controller: notesCtrl,
-                      maxLines: 2,
-                      decoration: const InputDecoration(labelText: 'Notes'),
-                    ),
-                    if (openInvoices.isNotEmpty) ...[
-                      const SizedBox(height: 14),
-                      const Text(
-                        'Optional Invoice Allocation (unallocated stays as customer advance):',
-                        style: TextStyle(
-                          fontSize: 12,
-                          fontWeight: FontWeight.w600,
-                          color: AppTheme.textSecondary,
-                        ),
-                      ),
-                      const SizedBox(height: 6),
-                      for (final inv in openInvoices)
-                        Padding(
-                          padding: const EdgeInsets.only(bottom: 8),
-                          child: Row(
-                            children: [
-                              Expanded(
-                                child: Text(
-                                  '${inv.invoiceNumber}\nDue: ${inv.balanceDue.formatInr()}',
-                                  style: const TextStyle(fontSize: 12.5),
-                                ),
-                              ),
-                              SizedBox(
-                                width: 130,
-                                child: TextField(
-                                  controller: allocCtrls[inv.id],
-                                  keyboardType:
-                                      const TextInputType.numberWithOptions(
-                                        decimal: true,
-                                      ),
-                                  decoration: const InputDecoration(
-                                    labelText: 'Allocate (₹)',
-                                    isDense: true,
-                                  ),
-                                ),
-                              ),
-                            ],
-                          ),
-                        ),
-                    ],
-                  ],
-                ),
-              ),
-            ),
-            actions: [
-              TextButton(
-                onPressed: () => Navigator.of(dialogContext).pop(),
-                child: const Text('Cancel'),
-              ),
-              FilledButton(
-                onPressed: () async {
-                  try {
-                    final amtPaise = MoneyPaise.parse(amountCtrl.text).paise;
-                    final allocs = <PaymentAllocationInput>[];
-                    for (final entry in allocCtrls.entries) {
-                      final raw = entry.value.text.trim();
-                      if (raw.isEmpty) continue;
-                      final p = MoneyPaise.parse(raw).paise;
-                      if (p > 0) {
-                        allocs.add(
-                          PaymentAllocationInput(
-                            invoiceId: entry.key,
-                            amountPaise: p,
-                          ),
-                        );
-                      }
-                    }
-                    final deviceId = await ref
-                        .read(appSettingsRepositoryProvider)
-                        .getValue(AppSettingsRepository.keyDeviceId);
-                    await ref
-                        .read(paymentRepositoryProvider)
-                        .recordPayment(
-                          businessId: active.business.id,
-                          deviceCode: active.device?.deviceCode ?? 'W1',
-                          includeFiscalYear:
-                              active.settings.invoiceNumberIncludeFy,
-                          input: CreatePaymentInput(
-                            customerId: selectedCustomerId,
-                            paymentDate: DateTime.now().toUtc(),
-                            amountPaise: amtPaise,
-                            method: method,
-                            referenceNumber: refCtrl.text,
-                            notes: notesCtrl.text,
-                            allocations: allocs,
-                          ),
-                          actorProfileId: active.profile.id,
-                          deviceId: deviceId,
-                        );
-                    ref.invalidate(paymentsListProvider);
-                    ref.invalidate(customerDuesListProvider);
-                    ref.invalidate(invoicesListProvider);
-                    ref.invalidate(billingSummaryProvider);
-                    ref.invalidate(customerDetailProvider(selectedCustomerId));
-                    ref.invalidate(
-                      customerLedgerEntriesProvider(selectedCustomerId),
-                    );
-                    ref.invalidate(pendingOutboxCountProvider);
-                    ref.invalidate(businessAuditLogsProvider);
-                    if (dialogContext.mounted) {
-                      Navigator.of(dialogContext).pop();
-                    }
-                  } catch (e) {
-                    setDialogState(() => error = '$e');
-                  }
-                },
-                child: const Text('Save Payment'),
-              ),
-            ],
-          );
-        },
-      ),
-    );
-    amountCtrl.dispose();
-    refCtrl.dispose();
-    notesCtrl.dispose();
-    for (final c in allocCtrls.values) {
-      c.dispose();
-    }
-  }
-
-  Future<void> _reverseDialog(BuildContext context, PaymentRecord p) async {
-    final reasonCtrl = TextEditingController();
-    final ok = await showDialog<bool>(
-      context: context,
-      builder: (dialogContext) => AlertDialog(
-        title: Text('Reverse ${p.paymentNumber}?'),
-        content: TextField(
-          controller: reasonCtrl,
-          maxLines: 2,
-          decoration: const InputDecoration(
-            labelText: 'Reversal Reason *',
-            hintText: 'e.g. Cheque bounced, entered in error',
-          ),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(dialogContext).pop(false),
-            child: const Text('Keep'),
-          ),
-          FilledButton(
-            style: FilledButton.styleFrom(
-              backgroundColor: AppTheme.dangerColor,
-            ),
-            onPressed: () => Navigator.of(dialogContext).pop(true),
-            child: const Text('Reverse Payment'),
-          ),
-        ],
-      ),
-    );
-    final reason = reasonCtrl.text.trim();
-    reasonCtrl.dispose();
-    if (ok != true) return;
-    try {
-      final active = await ref.read(activeBusinessProvider.future);
-      if (active == null) return;
-      await ref
-          .read(paymentRepositoryProvider)
-          .reversePayment(
-            businessId: active.business.id,
-            paymentId: p.id,
-            reason: reason,
-            actorProfileId: active.profile.id,
-          );
-      ref.invalidate(paymentsListProvider);
-      ref.invalidate(customerDuesListProvider);
-      ref.invalidate(invoicesListProvider);
-      ref.invalidate(billingSummaryProvider);
-      ref.invalidate(customerDetailProvider(p.customerId));
-      ref.invalidate(customerLedgerEntriesProvider(p.customerId));
-    } catch (e) {
-      if (context.mounted) {
-        ScaffoldMessenger.of(
-          context,
-        ).showSnackBar(SnackBar(content: Text('$e')));
-      }
-    }
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final paymentsAsync = ref.watch(paymentsListProvider(_search));
+  Widget build(BuildContext context, WidgetRef ref) {
+    final paymentsAsync = ref.watch(paymentsListProvider);
 
     return Padding(
-      padding: const EdgeInsets.all(16),
+      padding: const EdgeInsets.all(20),
       child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
+        crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Wrap(
-            spacing: 10,
-            runSpacing: 8,
-            crossAxisAlignment: WrapCrossAlignment.center,
+          Row(
             children: [
-              SizedBox(
-                width: 280,
-                child: TextField(
-                  controller: _searchCtrl,
-                  onChanged: (v) => setState(() => _search = v),
-                  decoration: const InputDecoration(
-                    hintText: 'Search payment # or customer...',
-                    prefixIcon: Icon(Icons.search, size: 20),
-                  ),
+              const Expanded(
+                child: Text(
+                  'Payments & Invoice Allocation',
+                  style: TextStyle(fontSize: 18, fontWeight: FontWeight.w600),
                 ),
               ),
               FilledButton.icon(
-                onPressed: () => _openRecordPaymentDialog(context),
+                onPressed: () async {
+                  final businessId = ref.read(activeBusinessIdProvider).value;
+                  if (businessId == null) return;
+                  final customers = await ref
+                      .read(customerRepositoryProvider)
+                      .listCustomers(businessId: businessId, isActive: true);
+                  final invoices = await ref
+                      .read(invoiceRepositoryProvider)
+                      .listInvoices(
+                        businessId: businessId,
+                        status: InvoiceStatus.issued,
+                      );
+                  if (!context.mounted) return;
+                  if (customers.isEmpty) {
+                    ScaffoldMessenger.of(context).showSnackBar(
+                      const SnackBar(
+                        content: Text('Add an active customer first.'),
+                      ),
+                    );
+                    return;
+                  }
+                  await showDialog<void>(
+                    context: context,
+                    barrierDismissible: false,
+                    builder: (_) => _RecordPaymentDialog(
+                      businessId: businessId,
+                      customers: customers,
+                      issuedInvoices: invoices,
+                    ),
+                  );
+                },
                 icon: const Icon(Icons.add, size: 18),
                 label: const Text('Record Payment'),
               ),
             ],
           ),
-          const SizedBox(height: 12),
+          const SizedBox(height: 14),
           Expanded(
             child: paymentsAsync.when(
               loading: () => const Center(child: CircularProgressIndicator()),
               error: (e, _) =>
-                  ErrorStateView(message: 'Failed to load payments: $e'),
+                  Center(child: Text('Error loading payments: $e')),
               data: (payments) {
                 if (payments.isEmpty) {
-                  return Center(
-                    child: Card(
-                      child: Padding(
-                        padding: const EdgeInsets.all(28),
-                        child: Column(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            const Icon(
-                              Icons.payments_outlined,
-                              size: 44,
-                              color: AppTheme.champagneGold,
-                            ),
-                            const SizedBox(height: 10),
-                            const Text(
-                              'No payments recorded yet',
-                              style: TextStyle(
-                                fontSize: 16,
-                                fontWeight: FontWeight.w600,
-                              ),
-                            ),
-                            const SizedBox(height: 12),
-                            FilledButton.icon(
-                              onPressed: () =>
-                                  _openRecordPaymentDialog(context),
-                              icon: const Icon(Icons.add, size: 18),
-                              label: const Text('Record Payment'),
-                            ),
-                          ],
-                        ),
-                      ),
-                    ),
-                  );
+                  return const Center(child: Text('No payments recorded yet.'));
                 }
-
                 return ListView.separated(
                   itemCount: payments.length,
                   separatorBuilder: (_, _) => const SizedBox(height: 8),
-                  itemBuilder: (context, i) {
-                    final p = payments[i];
+                  itemBuilder: (context, idx) {
+                    final p = payments[idx];
                     return Card(
                       child: ListTile(
+                        leading: Icon(
+                          p.status == PaymentStatus.reversed
+                              ? Icons.undo
+                              : Icons.payments_outlined,
+                          color: p.status == PaymentStatus.reversed
+                              ? AppTheme.danger
+                              : AppTheme.success,
+                        ),
                         title: Text(
-                          '${p.paymentNumber} • ${p.customerName}',
+                          '${p.paymentNumber} • ${p.customerName ?? 'Customer'} • ${p.status.label}',
                           style: const TextStyle(fontWeight: FontWeight.w600),
                         ),
                         subtitle: Text(
-                          '${p.paymentDate.substring(0, 10)} • ${p.method.label}'
-                          '${p.referenceNumber != null ? ' • Ref: ${p.referenceNumber}' : ''}'
-                          '\nAllocated: ${MoneyPaise(p.allocatedAmountPaise).formatInr()} • '
-                          'Advance: ${p.unallocated.formatInr()} • ${p.status.label}',
+                          '${p.paymentDate} • ${AppFormatters.money(Money.fromPaise(p.amountPaise))} (${p.method.label})'
+                          '${p.unallocatedAdvancePaise > 0 ? ' • Advance: ${AppFormatters.money(Money.fromPaise(p.unallocatedAdvancePaise))}' : ''}'
+                          '${p.referenceNo == null ? '' : ' • Ref: ${p.referenceNo}'}',
                         ),
-                        isThreeLine: true,
-                        trailing: Wrap(
-                          crossAxisAlignment: WrapCrossAlignment.center,
-                          spacing: 6,
-                          children: [
-                            Text(
-                              p.amount.formatInr(),
-                              style: TextStyle(
-                                fontWeight: FontWeight.w700,
-                                color: p.status == PaymentStatus.reversed
-                                    ? AppTheme.textSecondary
-                                    : AppTheme.navy,
-                                decoration: p.status == PaymentStatus.reversed
-                                    ? TextDecoration.lineThrough
-                                    : null,
-                              ),
-                            ),
-                            if (p.status == PaymentStatus.posted)
-                              IconButton(
-                                tooltip: 'Reverse payment',
-                                icon: const Icon(
-                                  Icons.undo,
-                                  size: 18,
-                                  color: AppTheme.dangerColor,
-                                ),
-                                onPressed: () => _reverseDialog(context, p),
-                              ),
-                          ],
-                        ),
+                        trailing: p.status == PaymentStatus.posted
+                            ? TextButton(
+                                onPressed: () async {
+                                  final reason = await showDialog<String>(
+                                    context: context,
+                                    builder: (_) =>
+                                        const _ReverseReasonDialog(),
+                                  );
+                                  if (reason == null || reason.trim().isEmpty) {
+                                    return;
+                                  }
+                                  final owner = await ref
+                                      .read(businessRepositoryProvider)
+                                      .getLocalOwnerProfile();
+                                  await ref
+                                      .read(paymentRepositoryProvider)
+                                      .reversePayment(
+                                        businessId: p.businessId,
+                                        paymentId: p.id,
+                                        reason: reason,
+                                        actorProfileId: owner?.id,
+                                      );
+                                  ref.invalidate(paymentsListProvider);
+                                  ref.invalidate(customerPaymentsProvider);
+                                  ref.invalidate(customerDuesListProvider);
+                                  ref.invalidate(customerLedgerProvider);
+                                  ref.invalidate(invoicePaymentSummaryProvider);
+                                },
+                                child: const Text('Reverse'),
+                              )
+                            : null,
                       ),
                     );
                   },
@@ -472,6 +146,308 @@ class _PaymentsScreenState extends ConsumerState<PaymentsScreen> {
           ),
         ],
       ),
+    );
+  }
+}
+
+class _RecordPaymentDialog extends ConsumerStatefulWidget {
+  const _RecordPaymentDialog({
+    required this.businessId,
+    required this.customers,
+    required this.issuedInvoices,
+  });
+
+  final String businessId;
+  final List<Customer> customers;
+  final List<Invoice> issuedInvoices;
+
+  @override
+  ConsumerState<_RecordPaymentDialog> createState() =>
+      _RecordPaymentDialogState();
+}
+
+class _RecordPaymentDialogState extends ConsumerState<_RecordPaymentDialog> {
+  final _formKey = GlobalKey<FormState>();
+  late String _customerId;
+  String? _invoiceId;
+  var _method = PaymentMethod.bankTransfer;
+  final _amountCtrl = TextEditingController();
+  final _allocCtrl = TextEditingController();
+  final _refCtrl = TextEditingController();
+  final _notesCtrl = TextEditingController();
+  String? _error;
+
+  @override
+  void initState() {
+    super.initState();
+    _customerId = widget.customers.first.id;
+  }
+
+  @override
+  void dispose() {
+    _amountCtrl.dispose();
+    _allocCtrl.dispose();
+    _refCtrl.dispose();
+    _notesCtrl.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final custInvoices = widget.issuedInvoices
+        .where((i) => i.customerId == _customerId)
+        .toList();
+
+    return AlertDialog(
+      title: const Text('Record Customer Payment'),
+      content: SizedBox(
+        width: 500,
+        child: SingleChildScrollView(
+          child: Form(
+            key: _formKey,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                DropdownButtonFormField<String>(
+                  initialValue: _customerId,
+                  isExpanded: true,
+                  decoration: const InputDecoration(labelText: 'Customer *'),
+                  items: [
+                    for (final c in widget.customers)
+                      DropdownMenuItem(
+                        value: c.id,
+                        child: Text(c.businessName),
+                      ),
+                  ],
+                  onChanged: (v) {
+                    if (v != null) {
+                      setState(() {
+                        _customerId = v;
+                        _invoiceId = null;
+                      });
+                    }
+                  },
+                ),
+                const SizedBox(height: 12),
+                TextFormField(
+                  controller: _amountCtrl,
+                  decoration: const InputDecoration(
+                    labelText: 'Amount Received (₹) *',
+                  ),
+                  validator: (v) {
+                    final req = AppValidators.requiredText(
+                      v,
+                      fieldName: 'Amount',
+                    );
+                    if (req != null) return req;
+                    try {
+                      if (Money.fromRupeesString(v!).paise <= 0) {
+                        return 'Amount must be greater than zero.';
+                      }
+                    } catch (_) {
+                      return 'Enter a valid positive amount.';
+                    }
+                    return null;
+                  },
+                ),
+                const SizedBox(height: 12),
+                DropdownButtonFormField<PaymentMethod>(
+                  initialValue: _method,
+                  isExpanded: true,
+                  decoration: const InputDecoration(
+                    labelText: 'Payment Method',
+                  ),
+                  items: const [
+                    DropdownMenuItem(
+                      value: PaymentMethod.cash,
+                      child: Text('Cash'),
+                    ),
+                    DropdownMenuItem(
+                      value: PaymentMethod.bankTransfer,
+                      child: Text('Bank Transfer'),
+                    ),
+                    DropdownMenuItem(
+                      value: PaymentMethod.upi,
+                      child: Text('UPI'),
+                    ),
+                    DropdownMenuItem(
+                      value: PaymentMethod.cheque,
+                      child: Text('Cheque'),
+                    ),
+                    DropdownMenuItem(
+                      value: PaymentMethod.other,
+                      child: Text('Other'),
+                    ),
+                  ],
+                  onChanged: (v) {
+                    if (v != null) setState(() => _method = v);
+                  },
+                ),
+                const SizedBox(height: 12),
+                if (custInvoices.isNotEmpty) ...[
+                  DropdownButtonFormField<String?>(
+                    initialValue: _invoiceId,
+                    isExpanded: true,
+                    decoration: const InputDecoration(
+                      labelText: 'Allocate to Invoice (optional)',
+                      helperText:
+                          'Unallocated remainder stays as advance credit.',
+                    ),
+                    items: [
+                      const DropdownMenuItem(
+                        value: null,
+                        child: Text('Keep full amount as advance'),
+                      ),
+                      for (final inv in custInvoices)
+                        DropdownMenuItem(
+                          value: inv.id,
+                          child: Text(
+                            '${inv.invoiceNumber} (${AppFormatters.money(Money.fromPaise(inv.totalPaise))})',
+                          ),
+                        ),
+                    ],
+                    onChanged: (v) => setState(() => _invoiceId = v),
+                  ),
+                  if (_invoiceId != null) ...[
+                    const SizedBox(height: 12),
+                    TextFormField(
+                      controller: _allocCtrl,
+                      decoration: const InputDecoration(
+                        labelText: 'Allocation Amount (₹, blank = full)',
+                      ),
+                      validator: (v) => AppValidators.optionalNonNegativeAmount(
+                        v,
+                        fieldName: 'Allocation',
+                      ),
+                    ),
+                  ],
+                  const SizedBox(height: 12),
+                ],
+                TextFormField(
+                  controller: _refCtrl,
+                  decoration: const InputDecoration(
+                    labelText: 'Reference / Transaction ID',
+                  ),
+                ),
+                const SizedBox(height: 12),
+                TextFormField(
+                  controller: _notesCtrl,
+                  decoration: const InputDecoration(labelText: 'Notes'),
+                ),
+                if (_error != null) ...[
+                  const SizedBox(height: 8),
+                  Text(
+                    _error!,
+                    style: TextStyle(
+                      color: Theme.of(context).colorScheme.error,
+                    ),
+                  ),
+                ],
+              ],
+            ),
+          ),
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(),
+          child: const Text('Cancel'),
+        ),
+        FilledButton(
+          onPressed: () async {
+            if (!_formKey.currentState!.validate()) return;
+            try {
+              final owner = await ref
+                  .read(businessRepositoryProvider)
+                  .getLocalOwnerProfile();
+              final amountPaise = Money.fromRupeesString(
+                _amountCtrl.text,
+              ).paise;
+              final allocations = <PaymentAllocationInput>[];
+              if (_invoiceId != null) {
+                final allocPaise = _allocCtrl.text.trim().isEmpty
+                    ? amountPaise
+                    : Money.fromRupeesString(_allocCtrl.text).paise;
+                if (allocPaise > 0) {
+                  allocations.add(
+                    PaymentAllocationInput(
+                      invoiceId: _invoiceId!,
+                      allocatedPaise: allocPaise,
+                    ),
+                  );
+                }
+              }
+              final today = DateTime.now().toUtc().toIso8601String().substring(
+                0,
+                10,
+              );
+              await ref
+                  .read(paymentRepositoryProvider)
+                  .recordPayment(
+                    RecordPaymentInput(
+                      businessId: widget.businessId,
+                      customerId: _customerId,
+                      paymentDate: today,
+                      amountPaise: amountPaise,
+                      method: _method,
+                      referenceNo: _refCtrl.text,
+                      notes: _notesCtrl.text,
+                      allocations: allocations,
+                    ),
+                    actorProfileId: owner?.id,
+                  );
+              ref.invalidate(paymentsListProvider);
+              ref.invalidate(customerPaymentsProvider);
+              ref.invalidate(customerDuesListProvider);
+              ref.invalidate(customerLedgerProvider);
+              ref.invalidate(invoicePaymentSummaryProvider);
+              ref.invalidate(syncHealthProvider);
+              ref.invalidate(auditLogCountProvider);
+              if (!context.mounted) return;
+              Navigator.of(context).pop();
+            } catch (e) {
+              setState(() => _error = '$e');
+            }
+          },
+          child: const Text('Save Payment'),
+        ),
+      ],
+    );
+  }
+}
+
+class _ReverseReasonDialog extends StatefulWidget {
+  const _ReverseReasonDialog();
+  @override
+  State<_ReverseReasonDialog> createState() => _ReverseReasonDialogState();
+}
+
+class _ReverseReasonDialogState extends State<_ReverseReasonDialog> {
+  final _ctrl = TextEditingController();
+  @override
+  void dispose() {
+    _ctrl.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: const Text('Reverse Payment'),
+      content: TextField(
+        controller: _ctrl,
+        decoration: const InputDecoration(labelText: 'Reversal Reason *'),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(),
+          child: const Text('Cancel'),
+        ),
+        FilledButton(
+          onPressed: () => Navigator.of(context).pop(_ctrl.text),
+          child: const Text('Confirm Reversal'),
+        ),
+      ],
     );
   }
 }

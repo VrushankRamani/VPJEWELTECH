@@ -1,30 +1,22 @@
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
-import '../../../core/providers/core_providers.dart';
+import '../../../shared/models/packing_record.dart';
+import '../../business_setup/application/business_providers.dart';
 import '../data/sqlite_packing_repository.dart';
-import '../domain/packing_models.dart';
-import '../domain/packing_repository.dart';
 
-final packingRepositoryProvider = Provider<PackingRepository>((ref) {
-  final db = ref.watch(appDatabaseProvider);
-  return SqlitePackingRepository(db.db);
+final packingRepositoryProvider = Provider<SqlitePackingRepository>((ref) {
+  return SqlitePackingRepository(
+    database: ref.watch(appDatabaseProvider),
+    idGenerator: ref.watch(idGeneratorProvider),
+    clock: ref.watch(appClockProvider),
+    mutationRecorder: ref.watch(mutationRecorderProvider),
+  );
 });
 
-final packableOutputsProvider =
-    FutureProvider.autoDispose<List<PackableOutputSummary>>((ref) async {
-      final active = await ref.watch(activeBusinessProvider.future);
-      if (active == null) return const [];
-      return ref
-          .watch(packingRepositoryProvider)
-          .listPackableOutputs(active.business.id);
-    });
-
-final packingRecordsProvider = FutureProvider.autoDispose<List<PackingRecord>>((
-  ref,
-) async {
-  final active = await ref.watch(activeBusinessProvider.future);
-  if (active == null) return const [];
+final packingRecordsProvider = FutureProvider<List<PackingRecord>>((ref) async {
+  final businessId = ref.watch(activeBusinessIdProvider).value;
+  if (businessId == null) return const [];
   return ref
       .watch(packingRepositoryProvider)
-      .listPackingRecords(businessId: active.business.id);
+      .listPackingRecords(businessId: businessId);
 });

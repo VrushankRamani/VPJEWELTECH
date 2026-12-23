@@ -1,4 +1,4 @@
-# vp_silver_wholesale
+# silvershop_management
 
 A new Flutter project.
 

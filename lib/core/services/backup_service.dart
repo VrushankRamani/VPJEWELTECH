@@ -1,566 +1,566 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:crypto/crypto.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
-import '../../shared/repositories/app_settings_repository.dart';
 import '../database/app_database.dart';
+import '../database/app_settings_keys.dart';
+import 'app_clock.dart';
 
-enum BackupKind {
-  manual('manual', 'Manual'),
-  auto('auto', 'Auto'),
-  safety('safety', 'Safety');
+/// Exception thrown when a `.ssbak` backup file fails integrity validation.
+class BackupValidationException implements Exception {
+  const BackupValidationException(this.message);
+  final String message;
 
-  const BackupKind(this.dbValue, this.label);
-  final String dbValue;
-  final String label;
+  @override
+  String toString() => message;
+}
 
-  static BackupKind fromDbValue(String? value) {
-    return BackupKind.values.firstWhere(
-      (k) => k.dbValue == value,
-      orElse: () => BackupKind.manual,
+/// Self-describing metadata stored inside every `.ssbak` backup container.
+class BackupManifest {
+  const BackupManifest({
+    required this.format,
+    required this.formatVersion,
+    required this.schemaVersion,
+    required this.appVersion,
+    required this.createdAt,
+    required this.businessCount,
+    required this.deviceSeriesCode,
+    required this.dbSizeBytes,
+    required this.sha256Hex,
+  });
+
+  final String format;
+  final int formatVersion;
+  final int schemaVersion;
+  final String appVersion;
+  final String createdAt;
+  final int businessCount;
+  final String deviceSeriesCode;
+  final int dbSizeBytes;
+  final String sha256Hex;
+
+  Map<String, Object?> toJson() => {
+    'format': format,
+    'format_version': formatVersion,
+    'schema_version': schemaVersion,
+    'app_version': appVersion,
+    'created_at': createdAt,
+    'business_count': businessCount,
+    'device_series_code': deviceSeriesCode,
+    'db_size_bytes': dbSizeBytes,
+    'sha256': sha256Hex,
+  };
+
+  factory BackupManifest.fromJson(Map<String, dynamic> json) {
+    final format = json['format'] as String?;
+    final formatVersion = json['format_version'] as int?;
+    final schemaVersion = json['schema_version'] as int?;
+    final appVersion = json['app_version'] as String?;
+    final createdAt = json['created_at'] as String?;
+    final businessCount = json['business_count'] as int?;
+    final deviceSeriesCode = json['device_series_code'] as String?;
+    final dbSizeBytes = json['db_size_bytes'] as int?;
+    final sha256Hex = json['sha256'] as String?;
+
+    if (format != BackupService.backupFormat ||
+        formatVersion != BackupService.backupFormatVersion ||
+        schemaVersion == null ||
+        appVersion == null ||
+        createdAt == null ||
+        businessCount == null ||
+        deviceSeriesCode == null ||
+        dbSizeBytes == null ||
+        sha256Hex == null ||
+        sha256Hex.isEmpty) {
+      throw const BackupValidationException(
+        'Backup manifest is missing required fields or has an unsupported format.',
+      );
+    }
+
+    return BackupManifest(
+      format: format!,
+      formatVersion: formatVersion!,
+      schemaVersion: schemaVersion,
+      appVersion: appVersion,
+      createdAt: createdAt,
+      businessCount: businessCount,
+      deviceSeriesCode: deviceSeriesCode,
+      dbSizeBytes: dbSizeBytes,
+      sha256Hex: sha256Hex,
     );
   }
 }
 
-final class BackupValidationResult {
-  const BackupValidationResult({
-    required this.isValid,
-    required this.message,
-    this.schemaVersion,
-    this.businessCount,
-    this.sha256Hex,
-    this.fileSizeBytes,
-    this.manifestPath,
-  });
+/// Validated `.ssbak` bundle ready to restore.
+class ValidatedBackup {
+  const ValidatedBackup({required this.manifest, required this.databaseBytes});
 
-  final bool isValid;
-  final String message;
-  final int? schemaVersion;
-  final int? businessCount;
-  final String? sha256Hex;
-  final int? fileSizeBytes;
-  final String? manifestPath;
+  final BackupManifest manifest;
+  final Uint8List databaseBytes;
 }
 
-final class BackupRecordInfo {
-  const BackupRecordInfo({
-    required this.fileName,
+/// Result of creating a backup file.
+class BackupCreationResult {
+  const BackupCreationResult({
     required this.filePath,
-    required this.kind,
-    required this.createdAt,
-    required this.fileSizeBytes,
-    this.schemaVersion,
-    this.sha256Hex,
+    required this.manifest,
+    required this.bytes,
   });
 
-  final String fileName;
   final String filePath;
-  final BackupKind kind;
-  final String createdAt;
-  final int fileSizeBytes;
-  final int? schemaVersion;
-  final String? sha256Hex;
+  final BackupManifest manifest;
+  final Uint8List bytes;
 }
 
-final class AutoBackupResult {
-  const AutoBackupResult({
-    required this.ran,
-    required this.success,
-    required this.message,
-    this.backupPath,
-    this.prunedCount = 0,
+/// Result of restoring a backup safely.
+class BackupRestoreResult {
+  const BackupRestoreResult({
+    required this.restoredDatabase,
+    required this.safetyBackupPath,
+    required this.manifest,
+    required this.previousDeviceSeriesCode,
   });
 
-  final bool ran;
-  final bool success;
-  final String message;
-  final String? backupPath;
-  final int prunedCount;
+  final AppDatabase restoredDatabase;
+  final String safetyBackupPath;
+  final BackupManifest manifest;
+  final String previousDeviceSeriesCode;
+
+  bool get deviceSeriesCodeChanged =>
+      previousDeviceSeriesCode != manifest.deviceSeriesCode;
 }
 
-/// Safe local SQLite backup, SHA-256 manifest, daily auto-backup retention,
-/// validation, and restore service.
+/// Device-local automatic backup configuration persisted in `app_settings`.
+class AutoBackupConfig {
+  const AutoBackupConfig({
+    this.enabled = false,
+    this.intervalDays = 1,
+    this.retentionCount = 7,
+    this.lastBackupAt,
+  });
+
+  final bool enabled;
+  final int intervalDays;
+  final int retentionCount;
+  final String? lastBackupAt;
+}
+
+/// Offline-first local SQLite backup & restore service (`BK-01`–`BK-05`).
 ///
-/// NOTE: Cloud synchronization (Phase 7) is NOT a substitute for backups.
-/// - Manual exports and pre-restore safety backups are NEVER auto-deleted.
-/// - Automatic retention deletes ONLY the oldest successful `auto` backups.
-final class BackupService {
-  const BackupService();
+/// Uses `PRAGMA wal_checkpoint(TRUNCATE);` + `VACUUM INTO` (with checkpointed
+/// file-copy fallback) so zero uncommitted WAL frames are lost. Packages DB
+/// bytes inside a single self-validating `.ssbak` JSON container with SHA-256
+/// checksum and schema metadata.
+class BackupService {
+  const BackupService({this._clock = const AppClock()});
 
-  static const int defaultFrequencyDays = 1;
-  static const int defaultRetentionCount = 7;
+  final AppClock _clock;
 
-  static const String autoPrefix = 'auto_vp_silver_backup_';
-  static const String manualPrefix = 'vp_silver_backup_';
-  static const String safetyPrefix = 'safety_before_restore_';
+  static const String backupFormat = 'silvershop_backup';
+  static const int backupFormatVersion = 1;
+  static const String appVersionLabel = '1.0.0+1';
+  static const String backupExtension = 'ssbak';
 
-  static const List<int> _sqliteHeaderBytes = [
-    0x53, 0x51, 0x4C, 0x69, 0x74, 0x65, 0x20, 0x66,
-    0x6F, 0x72, 0x6D, 0x61, 0x74, 0x20, 0x33, 0x00, // "SQLite format 3\0"
+  static const List<int> _sqliteMagic = [
+    0x53, 0x51, 0x4C, 0x69, 0x74, 0x65, 0x20, 0x66, // "SQLite f"
+    0x6F, 0x72, 0x6D, 0x61, 0x74, 0x20, 0x33, 0x00, // "ormat 3\0"
   ];
 
-  static String manifestPathFor(String dbPath) => '$dbPath.manifest.json';
-
-  static String generateFileName({
-    BackupKind kind = BackupKind.manual,
-    DateTime? now,
-  }) {
-    final t = (now ?? DateTime.now()).toUtc();
-    String two(int n) => n.toString().padLeft(2, '0');
-    final stamp =
-        '${t.year}${two(t.month)}${two(t.day)}_${two(t.hour)}${two(t.minute)}${two(t.second)}';
-    final prefix = switch (kind) {
-      BackupKind.auto => autoPrefix,
-      BackupKind.safety => safetyPrefix,
-      BackupKind.manual => manualPrefix,
-    };
-    return '$prefix${stamp}_v${AppDatabase.latestSchemaVersion}.db';
+  /// Returns `<appSupportDir>/backups`, creating it if necessary.
+  Future<Directory> getDefaultBackupDirectory() async {
+    final supportDir = await getApplicationSupportDirectory();
+    final backupDir = Directory(p.join(supportDir.path, 'backups'));
+    if (!backupDir.existsSync()) {
+      await backupDir.create(recursive: true);
+    }
+    return backupDir;
   }
 
-  Future<Directory> getDefaultBackupDir() async {
-    final supportDir = await getApplicationSupportDirectory();
-    final dir = Directory(p.join(supportDir.path, 'backups'));
+  /// Creates a WAL-safe snapshot and writes a self-validating `.ssbak` file
+  /// into [targetDirectory] (defaults to [getDefaultBackupDirectory]).
+  Future<BackupCreationResult> createBackup(
+    AppDatabase database, {
+    Directory? targetDirectory,
+    String filePrefix = 'silvershop_backup',
+  }) async {
+    if (database.path == inMemoryDatabasePath) {
+      throw const BackupValidationException(
+        'In-memory databases cannot be exported to a backup file.',
+      );
+    }
+
+    final dir = targetDirectory ?? await getDefaultBackupDirectory();
     if (!dir.existsSync()) {
       await dir.create(recursive: true);
     }
-    return dir;
-  }
 
-  static Future<String> computeSha256(String filePath) async {
-    final bytes = await File(filePath).readAsBytes();
-    return sha256.convert(bytes).toString();
-  }
-
-  /// Creates a consistent single-file backup using `VACUUM INTO`, writes a
-  /// SHA-256 JSON manifest sidecar, and validates the resulting file.
-  Future<BackupValidationResult> createBackup({
-    required Database db,
-    required String destinationPath,
-    BackupKind kind = BackupKind.manual,
-    DateTime? now,
-  }) async {
-    final destFile = File(destinationPath);
-    if (destFile.existsSync()) {
-      await destFile.delete();
-    }
-    final sidecar = File(manifestPathFor(destinationPath));
-    if (sidecar.existsSync()) {
-      await sidecar.delete();
-    }
-    await destFile.parent.create(recursive: true);
-
-    final escaped = destinationPath.replaceAll("'", "''");
-    await db.execute("VACUUM INTO '$escaped'");
-
-    final check = await validateBackupFile(destinationPath);
-    if (!check.isValid) {
-      return check;
-    }
-
-    final digest = await computeSha256(destinationPath);
-    final size = await destFile.length();
-    final createdAt = (now ?? DateTime.now()).toUtc().toIso8601String();
-    final manifest = <String, Object?>{
-      'kind': kind.dbValue,
-      'file_name': p.basename(destinationPath),
-      'created_at': createdAt,
-      'schema_version': check.schemaVersion,
-      'business_count': check.businessCount,
-      'file_size_bytes': size,
-      'sha256': digest,
-    };
-    await sidecar.writeAsString(
-      const JsonEncoder.withIndent('  ').convert(manifest),
-    );
-
-    return BackupValidationResult(
-      isValid: true,
-      message: '${check.message} SHA-256: ${digest.substring(0, 12)}...',
-      schemaVersion: check.schemaVersion,
-      businessCount: check.businessCount,
-      sha256Hex: digest,
-      fileSizeBytes: size,
-      manifestPath: sidecar.path,
-    );
-  }
-
-  /// Validates SQLite magic header, optional sidecar SHA-256 checksum,
-  /// `PRAGMA integrity_check`, schema version compatibility, and foreign keys.
-  Future<BackupValidationResult> validateBackupFile(
-    String filePath, {
-    String? expectedSha256,
-  }) async {
-    final file = File(filePath);
-    if (!file.existsSync()) {
-      return const BackupValidationResult(
-        isValid: false,
-        message: 'Backup file does not exist.',
-      );
-    }
-    final len = await file.length();
-    if (len < 100) {
-      return const BackupValidationResult(
-        isValid: false,
-        message: 'File is too small to be a valid SQLite backup.',
-      );
-    }
-
-    // Check exact SQLite magic header bytes.
-    final raf = await file.open();
-    final header = await raf.read(16);
-    await raf.close();
-    if (header.length < 16) {
-      return const BackupValidationResult(
-        isValid: false,
-        message: 'Invalid SQLite file header.',
-      );
-    }
-    for (var i = 0; i < 16; i++) {
-      if (header[i] != _sqliteHeaderBytes[i]) {
-        return const BackupValidationResult(
-          isValid: false,
-          message: 'Selected file is not a valid SQLite database.',
-        );
-      }
-    }
-
-    // Verify SHA-256 checksum when sidecar manifest or expected hash is present.
-    final actualSha = await computeSha256(filePath);
-    String? sidecarSha;
-    final sidecar = File(manifestPathFor(filePath));
-    if (sidecar.existsSync()) {
-      try {
-        final decoded =
-            jsonDecode(await sidecar.readAsString()) as Map<String, dynamic>;
-        sidecarSha = decoded['sha256'] as String?;
-      } catch (_) {
-        return const BackupValidationResult(
-          isValid: false,
-          message: 'Backup manifest file is corrupted or unreadable.',
-        );
-      }
-    }
-    final targetSha = expectedSha256 ?? sidecarSha;
-    if (targetSha != null &&
-        targetSha.isNotEmpty &&
-        actualSha.toLowerCase() != targetSha.toLowerCase()) {
-      return BackupValidationResult(
-        isValid: false,
-        message:
-            'SHA-256 checksum mismatch! Backup file may have been modified or corrupted.',
-        sha256Hex: actualSha,
-        fileSizeBytes: len,
-      );
-    }
-
-    sqfliteFfiInit();
-    Database? checkDb;
+    final rawDb = database.raw;
+    // Flush WAL so zero uncommitted data is missing from the snapshot (`BK-01`).
     try {
-      checkDb = await databaseFactoryFfi.openDatabase(
-        filePath,
-        options: OpenDatabaseOptions(readOnly: true, singleInstance: false),
-      );
+      await rawDb.rawQuery('PRAGMA wal_checkpoint(TRUNCATE);');
+    } catch (_) {
+      // Non-WAL journals ignore checkpoint safely.
+    }
 
-      final integrityRows = await checkDb.rawQuery('PRAGMA integrity_check;');
-      final integrityMsg = integrityRows.first.values.first?.toString() ?? '';
-      if (integrityMsg.toLowerCase() != 'ok') {
-        return BackupValidationResult(
-          isValid: false,
-          message: 'Database integrity check failed: $integrityMsg',
+    final tempDir = await Directory.systemTemp.createTemp('ss_snap_');
+    final snapshotPath = p.join(tempDir.path, 'snapshot.db');
+    Uint8List dbBytes;
+    try {
+      try {
+        final escaped = snapshotPath.replaceAll("'", "''");
+        await rawDb.execute("VACUUM INTO '$escaped'");
+        dbBytes = await File(snapshotPath).readAsBytes();
+      } catch (_) {
+        // Fallback: copy checkpointed database file directly.
+        dbBytes = await File(database.path).readAsBytes();
+      }
+    } finally {
+      if (tempDir.existsSync()) {
+        await tempDir.delete(recursive: true);
+      }
+    }
+
+    final schemaVersion = await rawDb.getVersion();
+    final bizRes = await rawDb.rawQuery(
+      'SELECT COUNT(*) AS cnt FROM businesses',
+    );
+    final businessCount = (bizRes.first['cnt'] as int?) ?? 0;
+    final devRows = await rawDb.query(
+      'app_settings',
+      columns: ['value'],
+      where: 'key = ?',
+      whereArgs: [AppSettingsKeys.deviceSeriesCode],
+      limit: 1,
+    );
+    final deviceSeriesCode = devRows.isNotEmpty
+        ? (devRows.first['value'] as String? ?? 'D1')
+        : 'D1';
+
+    final checksum = sha256.convert(dbBytes).toString();
+    final nowIso = _clock.nowIsoUtc();
+    final manifest = BackupManifest(
+      format: backupFormat,
+      formatVersion: backupFormatVersion,
+      schemaVersion: schemaVersion,
+      appVersion: appVersionLabel,
+      createdAt: nowIso,
+      businessCount: businessCount,
+      deviceSeriesCode: deviceSeriesCode,
+      dbSizeBytes: dbBytes.length,
+      sha256Hex: checksum,
+    );
+
+    final containerJson = jsonEncode({
+      'manifest': manifest.toJson(),
+      'db_base64': base64Encode(dbBytes),
+    });
+    final containerBytes = Uint8List.fromList(utf8.encode(containerJson));
+
+    final stamp = nowIso
+        .replaceAll(':', '-')
+        .replaceAll('.', '-')
+        .replaceAll('Z', '');
+    final fileName = '${filePrefix}_$stamp.$backupExtension';
+    final outFile = File(p.join(dir.path, fileName));
+    await outFile.writeAsBytes(containerBytes, flush: true);
+
+    return BackupCreationResult(
+      filePath: outFile.path,
+      manifest: manifest,
+      bytes: containerBytes,
+    );
+  }
+
+  /// Validates container JSON, manifest fields, schema version, SHA-256
+  /// checksum, SQLite header magic bytes, and `PRAGMA integrity_check;`.
+  Future<ValidatedBackup> validateBackupBytes(
+    Uint8List containerBytes, {
+    int? maxSupportedSchemaVersion,
+  }) async {
+    final maxSchema = maxSupportedSchemaVersion ?? AppDatabase.latestVersion;
+
+    Map<String, dynamic> envelope;
+    try {
+      final decoded = jsonDecode(utf8.decode(containerBytes));
+      if (decoded is! Map<String, dynamic>) {
+        throw const BackupValidationException(
+          'Backup file is not a valid JSON container.',
         );
       }
-
-      final tables = await checkDb.rawQuery(
-        "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'schema_migrations'",
+      envelope = decoded;
+    } on BackupValidationException {
+      rethrow;
+    } catch (_) {
+      throw const BackupValidationException(
+        'Backup file is corrupt or not in .ssbak format.',
       );
-      if (tables.isEmpty) {
-        return const BackupValidationResult(
-          isValid: false,
-          message: 'Backup is missing VP Silver schema_migrations metadata.',
+    }
+
+    final rawManifest = envelope['manifest'];
+    final dbBase64 = envelope['db_base64'];
+    if (rawManifest is! Map<String, dynamic> || dbBase64 is! String) {
+      throw const BackupValidationException(
+        'Backup file is missing manifest or database payload.',
+      );
+    }
+
+    final manifest = BackupManifest.fromJson(rawManifest);
+    if (manifest.schemaVersion > maxSchema) {
+      throw BackupValidationException(
+        'Backup schema v${manifest.schemaVersion} is newer than this app supports (v$maxSchema). Please update the app first.',
+      );
+    }
+
+    Uint8List dbBytes;
+    try {
+      dbBytes = base64Decode(dbBase64);
+    } catch (_) {
+      throw const BackupValidationException(
+        'Backup database payload could not be decoded.',
+      );
+    }
+
+    if (dbBytes.length != manifest.dbSizeBytes) {
+      throw const BackupValidationException(
+        'Backup database size does not match manifest (file may be truncated).',
+      );
+    }
+
+    final actualSha256 = sha256.convert(dbBytes).toString();
+    if (actualSha256 != manifest.sha256Hex) {
+      throw const BackupValidationException(
+        'Backup SHA-256 checksum mismatch. File may be corrupt or tampered with.',
+      );
+    }
+
+    if (dbBytes.length < _sqliteMagic.length) {
+      throw const BackupValidationException(
+        'Backup database payload is too small to be a valid SQLite file.',
+      );
+    }
+    for (var i = 0; i < _sqliteMagic.length; i++) {
+      if (dbBytes[i] != _sqliteMagic[i]) {
+        throw const BackupValidationException(
+          'Backup payload does not have a valid SQLite header.',
         );
       }
+    }
 
-      final verRows = await checkDb.rawQuery(
-        'SELECT COALESCE(MAX(version), 0) AS ver FROM schema_migrations',
+    // Run PRAGMA integrity_check on an isolated temporary copy.
+    final tempDir = await Directory.systemTemp.createTemp('ss_verify_');
+    final tempDbPath = p.join(tempDir.path, 'verify.db');
+    Database? verifyDb;
+    try {
+      await File(tempDbPath).writeAsBytes(dbBytes, flush: true);
+      verifyDb = await databaseFactory.openDatabase(
+        tempDbPath,
+        options: OpenDatabaseOptions(readOnly: true),
       );
-      final schemaVer = (verRows.first['ver'] as int?) ?? 0;
-      if (schemaVer <= 0 || schemaVer > AppDatabase.latestSchemaVersion) {
-        return BackupValidationResult(
-          isValid: false,
-          message:
-              'Incompatible backup schema version v$schemaVer (app supports up to v${AppDatabase.latestSchemaVersion}).',
-          schemaVersion: schemaVer,
+      final check = await verifyDb.rawQuery('PRAGMA integrity_check;');
+      final status = check.isNotEmpty
+          ? (check.first.values.first?.toString().toLowerCase() ?? '')
+          : '';
+      if (status != 'ok') {
+        throw BackupValidationException(
+          'SQLite integrity_check failed: $status',
         );
       }
-
-      final fkRows = await checkDb.rawQuery('PRAGMA foreign_key_check;');
-      if (fkRows.isNotEmpty) {
-        return BackupValidationResult(
-          isValid: false,
-          message:
-              'Foreign-key check failed (${fkRows.length} broken reference(s)).',
-          schemaVersion: schemaVer,
-        );
-      }
-
-      final bizRows = await checkDb.rawQuery(
-        'SELECT COUNT(*) AS cnt FROM businesses',
-      );
-      final bizCount = (bizRows.first['cnt'] as int?) ?? 0;
-
-      return BackupValidationResult(
-        isValid: true,
-        message:
-            'Valid backup (Schema v$schemaVer, $bizCount business(es), integrity OK).',
-        schemaVersion: schemaVer,
-        businessCount: bizCount,
-        sha256Hex: actualSha,
-        fileSizeBytes: len,
-        manifestPath: sidecar.existsSync() ? sidecar.path : null,
-      );
+    } on BackupValidationException {
+      rethrow;
     } catch (e) {
-      return BackupValidationResult(
-        isValid: false,
-        message: 'Backup file appears corrupted or unreadable: $e',
+      throw BackupValidationException(
+        'Could not open backup database for verification: $e',
       );
     } finally {
-      await checkDb?.close();
+      await verifyDb?.close();
+      if (tempDir.existsSync()) {
+        await tempDir.delete(recursive: true);
+      }
     }
+
+    return ValidatedBackup(manifest: manifest, databaseBytes: dbBytes);
   }
 
-  /// Runs a daily (configurable) automatic local backup if due.
-  ///
-  /// Retention guarantee: deletes ONLY the oldest successful automatic backups
-  /// (`auto_vp_silver_backup_*.db` with manifest `kind == 'auto'`).
-  /// Manual exports and pre-restore safety backups are NEVER deleted.
-  Future<AutoBackupResult> runAutoBackupIfDue({
-    required Database db,
-    required AppSettingsRepository appSettings,
-    Directory? backupDir,
-    DateTime? now,
+  /// Validates [containerBytes], creates a pre-restore safety backup of
+  /// [currentDatabase], replaces the live DB file cleanly, removes stale WAL/SHM
+  /// sidecar files, and returns a freshly opened [AppDatabase].
+  Future<BackupRestoreResult> restoreBackup({
+    required AppDatabase currentDatabase,
+    required Uint8List containerBytes,
+    Directory? safetyBackupDirectory,
+    String? overrideDeviceSeriesCode,
   }) async {
-    final current = (now ?? DateTime.now()).toUtc();
-    final enabledRaw = await appSettings.getValue(
-      AppSettingsRepository.keyAutoBackupEnabled,
-    );
-    final enabled = enabledRaw == null ? true : enabledRaw == '1';
-    if (!enabled) {
-      return const AutoBackupResult(
-        ran: false,
-        success: true,
-        message: 'Automatic local backup is disabled.',
-      );
-    }
+    final validated = await validateBackupBytes(containerBytes);
+    final dbPath = currentDatabase.path;
 
-    final freqDays =
-        int.tryParse(
-          await appSettings.getValue(
-                AppSettingsRepository.keyAutoBackupFrequencyDays,
-              ) ??
-              '',
-        ) ??
-        defaultFrequencyDays;
-    final retention =
-        int.tryParse(
-          await appSettings.getValue(
-                AppSettingsRepository.keyBackupRetentionCount,
-              ) ??
-              '',
-        ) ??
-        defaultRetentionCount;
+    // Remember current device_series_code before replacing.
+    final devRows = await currentDatabase.raw.query(
+      'app_settings',
+      columns: ['value'],
+      where: 'key = ?',
+      whereArgs: [AppSettingsKeys.deviceSeriesCode],
+      limit: 1,
+    );
+    final previousDeviceCode = devRows.isNotEmpty
+        ? (devRows.first['value'] as String? ?? 'D1')
+        : 'D1';
 
-    final lastIso = await appSettings.getValue(
-      AppSettingsRepository.keyLastAutoBackupAt,
-    );
-    if (lastIso != null && lastIso.isNotEmpty) {
-      final lastDt = DateTime.tryParse(lastIso)?.toUtc();
-      if (lastDt != null &&
-          current.difference(lastDt) < Duration(days: freqDays.clamp(1, 365))) {
-        return const AutoBackupResult(
-          ran: false,
-          success: true,
-          message: 'Automatic backup is up to date.',
-        );
-      }
-    }
-
-    final dir = backupDir ?? await getDefaultBackupDir();
-    if (!dir.existsSync()) {
-      await dir.create(recursive: true);
-    }
-    final filePath = p.join(
-      dir.path,
-      generateFileName(kind: BackupKind.auto, now: current),
-    );
-    final res = await createBackup(
-      db: db,
-      destinationPath: filePath,
-      kind: BackupKind.auto,
-      now: current,
-    );
-    if (!res.isValid) {
-      await appSettings.setValue(
-        AppSettingsRepository.keyLastAutoBackupStatus,
-        'Failed: ${res.message}',
-      );
-      return AutoBackupResult(ran: true, success: false, message: res.message);
-    }
-
-    await appSettings.setValue(
-      AppSettingsRepository.keyLastAutoBackupAt,
-      current.toIso8601String(),
-    );
-    await appSettings.setValue(
-      AppSettingsRepository.keyLastAutoBackupStatus,
-      'OK (${p.basename(filePath)})',
+    // Always create a pre-restore safety backup first (`BK-04`).
+    final safety = await createBackup(
+      currentDatabase,
+      targetDirectory: safetyBackupDirectory,
+      filePrefix: 'pre_restore_safety',
     );
 
-    final pruned = await pruneOldAutoBackups(
-      backupDir: dir,
-      keepCount: retention.clamp(1, 90),
-    );
+    await currentDatabase.close();
 
-    return AutoBackupResult(
-      ran: true,
-      success: true,
-      message: res.message,
-      backupPath: filePath,
-      prunedCount: pruned,
-    );
-  }
-
-  /// Deletes ONLY the oldest successful automatic backups beyond `keepCount`.
-  /// Strictly ignores manual exports and pre-restore safety backups.
-  Future<int> pruneOldAutoBackups({
-    required Directory backupDir,
-    int keepCount = defaultRetentionCount,
-  }) async {
-    if (!backupDir.existsSync()) return 0;
-    final all = await listBackups(backupDir);
-    final autoBackups = all
-        .where(
-          (b) => b.kind == BackupKind.auto && b.fileName.startsWith(autoPrefix),
-        )
-        .toList();
-    if (autoBackups.length <= keepCount) return 0;
-
-    // `listBackups` sorts newest first; prune from index `keepCount` onward.
-    var pruned = 0;
-    for (final old in autoBackups.sublist(keepCount)) {
-      final dbFile = File(old.filePath);
-      if (dbFile.existsSync()) {
-        await dbFile.delete();
-        pruned++;
-      }
-      final manifest = File(manifestPathFor(old.filePath));
-      if (manifest.existsSync()) {
-        await manifest.delete();
-      }
-    }
-    return pruned;
-  }
-
-  /// Lists backup files inside `backupDir`, newest first.
-  Future<List<BackupRecordInfo>> listBackups(Directory backupDir) async {
-    if (!backupDir.existsSync()) return const [];
-    final entries = <BackupRecordInfo>[];
-    for (final entity in backupDir.listSync()) {
-      if (entity is! File) continue;
-      if (!entity.path.endsWith('.db')) continue;
-
-      final name = p.basename(entity.path);
-      final sidecar = File(manifestPathFor(entity.path));
-      BackupKind kind = name.startsWith(autoPrefix)
-          ? BackupKind.auto
-          : name.startsWith(safetyPrefix)
-          ? BackupKind.safety
-          : BackupKind.manual;
-      String createdAt = entity.lastModifiedSync().toUtc().toIso8601String();
-      int? schemaVer;
-      String? sha;
-
+    // Remove stale WAL/SHM files so old frames cannot corrupt restored DB.
+    for (final suffix in const ['-wal', '-shm']) {
+      final sidecar = File('$dbPath$suffix');
       if (sidecar.existsSync()) {
-        try {
-          final m =
-              jsonDecode(await sidecar.readAsString()) as Map<String, dynamic>;
-          kind = BackupKind.fromDbValue(m['kind'] as String?);
-          createdAt = (m['created_at'] as String?) ?? createdAt;
-          schemaVer = m['schema_version'] as int?;
-          sha = m['sha256'] as String?;
-        } catch (_) {
-          // Keep filesystem metadata if sidecar cannot be read.
+        await sidecar.delete();
+      }
+    }
+
+    await File(dbPath).writeAsBytes(validated.databaseBytes, flush: true);
+
+    final reopened = await AppDatabase.openAtPath(dbPath);
+    if (overrideDeviceSeriesCode != null &&
+        overrideDeviceSeriesCode.trim().isNotEmpty) {
+      await reopened.raw.insert('app_settings', {
+        'key': AppSettingsKeys.deviceSeriesCode,
+        'value': overrideDeviceSeriesCode.trim().toUpperCase(),
+        'updated_at': _clock.nowIsoUtc(),
+      }, conflictAlgorithm: ConflictAlgorithm.replace);
+    }
+
+    return BackupRestoreResult(
+      restoredDatabase: reopened,
+      safetyBackupPath: safety.filePath,
+      manifest: validated.manifest,
+      previousDeviceSeriesCode: previousDeviceCode,
+    );
+  }
+
+  /// Reads automatic backup configuration from device-local `app_settings`.
+  Future<AutoBackupConfig> readAutoBackupConfig(AppDatabase database) async {
+    final rows = await database.raw.query(
+      'app_settings',
+      where: 'key IN (?, ?, ?, ?)',
+      whereArgs: [
+        AppSettingsKeys.autoBackupEnabled,
+        AppSettingsKeys.autoBackupIntervalDays,
+        AppSettingsKeys.autoBackupRetentionCount,
+        AppSettingsKeys.lastAutoBackupAt,
+      ],
+    );
+    final map = {
+      for (final row in rows) row['key']! as String: row['value'] as String?,
+    };
+    return AutoBackupConfig(
+      enabled: map[AppSettingsKeys.autoBackupEnabled] == '1',
+      intervalDays:
+          int.tryParse(map[AppSettingsKeys.autoBackupIntervalDays] ?? '') ?? 1,
+      retentionCount:
+          int.tryParse(map[AppSettingsKeys.autoBackupRetentionCount] ?? '') ??
+          7,
+      lastBackupAt: map[AppSettingsKeys.lastAutoBackupAt],
+    );
+  }
+
+  /// Saves automatic backup configuration to device-local `app_settings`.
+  Future<void> saveAutoBackupConfig(
+    AppDatabase database,
+    AutoBackupConfig config,
+  ) async {
+    final now = _clock.nowIsoUtc();
+    await database.transaction((txn) async {
+      Future<void> put(String key, String value) => txn.insert('app_settings', {
+        'key': key,
+        'value': value,
+        'updated_at': now,
+      }, conflictAlgorithm: ConflictAlgorithm.replace);
+
+      await put(AppSettingsKeys.autoBackupEnabled, config.enabled ? '1' : '0');
+      await put(
+        AppSettingsKeys.autoBackupIntervalDays,
+        config.intervalDays.clamp(1, 30).toString(),
+      );
+      await put(
+        AppSettingsKeys.autoBackupRetentionCount,
+        config.retentionCount.clamp(1, 50).toString(),
+      );
+    });
+  }
+
+  /// Runs an automatic local backup if enabled and past its due interval, then
+  /// prunes older `auto_backup_*.ssbak` files beyond `retentionCount`.
+  Future<BackupCreationResult?> runAutoBackupIfDue(
+    AppDatabase database, {
+    Directory? targetDirectory,
+  }) async {
+    final config = await readAutoBackupConfig(database);
+    if (!config.enabled) return null;
+
+    if (config.lastBackupAt != null) {
+      final last = DateTime.tryParse(config.lastBackupAt!);
+      if (last != null) {
+        final elapsed = _clock.nowUtc().difference(last);
+        if (elapsed < Duration(days: config.intervalDays)) {
+          return null;
         }
       }
-      entries.add(
-        BackupRecordInfo(
-          fileName: name,
-          filePath: entity.path,
-          kind: kind,
-          createdAt: createdAt,
-          fileSizeBytes: await entity.length(),
-          schemaVersion: schemaVer,
-          sha256Hex: sha,
-        ),
-      );
-    }
-    entries.sort((a, b) => b.createdAt.compareTo(a.createdAt));
-    return entries;
-  }
-
-  /// Safely restores `backupPath` into `activeDbPath`:
-  /// 1. Validates the selected backup (SHA-256 checksum if manifest exists,
-  ///    header, SQLite integrity, schema version, foreign keys).
-  /// 2. Creates a verified pre-restore safety backup (`kind: safety`).
-  /// 3. Closes current database, removes stale WAL/SHM, copies file.
-  /// 4. Re-validates the restored database file before reporting success.
-  Future<({BackupValidationResult result, String safetyBackupPath})>
-  restoreBackup({
-    required Database activeDb,
-    required String activeDbPath,
-    required String backupPath,
-    required String safetyBackupPath,
-  }) async {
-    final preCheck = await validateBackupFile(backupPath);
-    if (!preCheck.isValid) {
-      return (result: preCheck, safetyBackupPath: '');
     }
 
-    // Step 2: create safety backup BEFORE overwriting anything.
-    final safetyCheck = await createBackup(
-      db: activeDb,
-      destinationPath: safetyBackupPath,
-      kind: BackupKind.safety,
+    final created = await createBackup(
+      database,
+      targetDirectory: targetDirectory,
+      filePrefix: 'auto_backup',
     );
-    if (!safetyCheck.isValid) {
-      return (
-        result: BackupValidationResult(
-          isValid: false,
-          message:
-              'Aborted: could not create safety backup (${safetyCheck.message}).',
-        ),
-        safetyBackupPath: '',
-      );
-    }
+    await database.raw.insert('app_settings', {
+      'key': AppSettingsKeys.lastAutoBackupAt,
+      'value': created.manifest.createdAt,
+      'updated_at': _clock.nowIsoUtc(),
+    }, conflictAlgorithm: ConflictAlgorithm.replace);
 
-    // Step 3: close active DB and replace file safely (removing WAL/SHM).
-    await activeDb.close();
-    for (final suffix in ['-wal', '-shm']) {
-      final walFile = File('$activeDbPath$suffix');
-      if (walFile.existsSync()) {
-        await walFile.delete();
+    // Prune older auto_backup_*.ssbak files beyond retentionCount.
+    final dir = targetDirectory ?? await getDefaultBackupDirectory();
+    if (dir.existsSync()) {
+      final autoFiles =
+          dir
+              .listSync()
+              .whereType<File>()
+              .where((f) => p.basename(f.path).startsWith('auto_backup_'))
+              .toList()
+            ..sort((a, b) => b.path.compareTo(a.path));
+      if (autoFiles.length > config.retentionCount) {
+        for (final stale in autoFiles.sublist(config.retentionCount)) {
+          try {
+            await stale.delete();
+          } catch (_) {}
+        }
       }
     }
-    await File(backupPath).copy(activeDbPath);
 
-    // Step 4: verify restored file (match SHA-256 of source backup!).
-    final postCheck = await validateBackupFile(
-      activeDbPath,
-      expectedSha256: preCheck.sha256Hex,
-    );
-    return (result: postCheck, safetyBackupPath: safetyBackupPath);
+    return created;
+  }
+
+  /// Lists existing `.ssbak` backup files in [directory] newest-first.
+  Future<List<File>> listBackups({Directory? directory}) async {
+    final dir = directory ?? await getDefaultBackupDirectory();
+    if (!dir.existsSync()) return const [];
+    final files =
+        dir
+            .listSync()
+            .whereType<File>()
+            .where((f) => f.path.endsWith('.$backupExtension'))
+            .toList()
+          ..sort((a, b) => b.path.compareTo(a.path));
+    return files;
   }
 }

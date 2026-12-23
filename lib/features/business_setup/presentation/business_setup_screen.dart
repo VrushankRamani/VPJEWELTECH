@@ -1,22 +1,22 @@
-import 'dart:io';
-
-import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
-import '../../../core/providers/core_providers.dart';
-import '../../../shared/models/business_models.dart';
-import '../../silver_rates/presentation/quick_rate_dialog.dart';
+import '../../../core/utils/precision.dart';
+import '../../../core/utils/validators.dart';
+import '../../../shared/models/business_enums.dart';
+import '../../../shared/repositories/business_repository.dart';
+import '../application/business_providers.dart';
 
-/// First-run local business setup and "Add Another Business" screen.
+/// First-run local business setup wizard (and "Add another business" flow).
 ///
-/// Registers a local owner profile, business record, default settings, and
-/// this device's unique `device_code` for collision-free offline numbering.
+/// Runs completely offline and persists business, local owner profile, owner
+/// membership, synced default settings, device-local `device_series_code`,
+/// audit log, and outbox queue entries in one SQLite transaction.
 class BusinessSetupScreen extends ConsumerStatefulWidget {
-  const BusinessSetupScreen({super.key, this.isAddingAdditional = false});
+  const BusinessSetupScreen({super.key, this.isAdditionalBusiness = false});
 
-  final bool isAddingAdditional;
+  final bool isAdditionalBusiness;
 
   @override
   ConsumerState<BusinessSetupScreen> createState() =>
@@ -27,171 +27,246 @@ class _BusinessSetupScreenState extends ConsumerState<BusinessSetupScreen> {
   final _formKey = GlobalKey<FormState>();
   final _businessNameCtrl = TextEditingController();
   final _ownerNameCtrl = TextEditingController();
-  final _cityCtrl = TextEditingController();
   final _phoneCtrl = TextEditingController();
+  final _emailCtrl = TextEditingController();
   final _gstinCtrl = TextEditingController();
+  final _cityCtrl = TextEditingController();
+  final _stateCtrl = TextEditingController();
+  final _pinCodeCtrl = TextEditingController();
+  final _addressCtrl = TextEditingController();
   final _invoicePrefixCtrl = TextEditingController(text: 'INV');
-  late final TextEditingController _deviceCodeCtrl;
-  late final TextEditingController _deviceNameCtrl;
+  final _deviceCodeCtrl = TextEditingController(text: 'D1');
+  final _defaultMarkupCtrl = TextEditingController(text: '0');
 
-  bool _gstEnabled = false;
-  bool _submitting = false;
+  WeightUnit _weightUnit = WeightUnit.gram;
+  RoundingPolicy _roundingPolicy = RoundingPolicy.halfUp;
+  bool _enableGst = true;
+  bool _isSaving = false;
   String? _error;
 
   @override
   void initState() {
     super.initState();
-    final isAndroid = !kIsWeb && Platform.isAndroid;
-    _deviceCodeCtrl = TextEditingController(text: isAndroid ? 'A1' : 'W1');
-    _deviceNameCtrl = TextEditingController(
-      text: isAndroid ? 'Android Device' : 'Windows Desktop',
-    );
+    _prefillDefaults();
+  }
+
+  Future<void> _prefillDefaults() async {
+    final repo = ref.read(businessRepositoryProvider);
+    final deviceCode = await repo.getDeviceSeriesCode();
+    final owner = await repo.getLocalOwnerProfile();
+    if (!mounted) return;
+    setState(() {
+      _deviceCodeCtrl.text = deviceCode;
+      if (owner != null && widget.isAdditionalBusiness) {
+        _ownerNameCtrl.text = owner.fullName;
+      }
+    });
   }
 
   @override
   void dispose() {
     _businessNameCtrl.dispose();
     _ownerNameCtrl.dispose();
-    _cityCtrl.dispose();
     _phoneCtrl.dispose();
+    _emailCtrl.dispose();
     _gstinCtrl.dispose();
+    _cityCtrl.dispose();
+    _stateCtrl.dispose();
+    _pinCodeCtrl.dispose();
+    _addressCtrl.dispose();
     _invoicePrefixCtrl.dispose();
     _deviceCodeCtrl.dispose();
-    _deviceNameCtrl.dispose();
+    _defaultMarkupCtrl.dispose();
     super.dispose();
-  }
-
-  DevicePlatform _currentPlatform() {
-    if (!kIsWeb && Platform.isWindows) return DevicePlatform.windows;
-    if (!kIsWeb && Platform.isAndroid) return DevicePlatform.android;
-    return DevicePlatform.other;
   }
 
   Future<void> _submit() async {
     if (!_formKey.currentState!.validate()) return;
     setState(() {
-      _submitting = true;
+      _isSaving = true;
       _error = null;
     });
 
     try {
+      final markupText = _defaultMarkupCtrl.text.trim();
+      final markupBps = markupText.isEmpty
+          ? 0
+          : PercentageBps.fromPercentString(markupText).bps;
+
       await ref
-          .read(activeBusinessProvider.notifier)
+          .read(businessesProvider.notifier)
           .createBusiness(
             CreateBusinessInput(
               businessName: _businessNameCtrl.text,
               ownerName: _ownerNameCtrl.text,
-              deviceCode: _deviceCodeCtrl.text,
-              deviceName: _deviceNameCtrl.text,
-              platform: _currentPlatform(),
-              city: _cityCtrl.text,
               phone: _phoneCtrl.text,
+              email: _emailCtrl.text,
               gstin: _gstinCtrl.text,
+              city: _cityCtrl.text,
+              state: _stateCtrl.text,
+              pinCode: _pinCodeCtrl.text,
+              address: _addressCtrl.text,
+              defaultWeightUnit: _weightUnit,
+              enableGst: _enableGst,
+              defaultGstBps: _enableGst ? 300 : 0,
+              defaultMarkupBps: markupBps,
+              roundingPolicy: _roundingPolicy,
               invoicePrefix: _invoicePrefixCtrl.text,
-              gstEnabled: _gstEnabled,
+              deviceSeriesCode: _deviceCodeCtrl.text,
             ),
           );
-      if (mounted) {
-        // First-time rate prerequisite prompt (can be skipped if offline).
-        await showQuickUpdateRateDialog(context, ref);
-        if (mounted) {
-          context.go('/dashboard');
-        }
-      }
+
+      if (!mounted) return;
+      context.go('/dashboard');
     } catch (e) {
+      if (!mounted) return;
       setState(() {
-        _error = e.toString().replaceFirst('Invalid argument(s): ', '');
+        _error = 'Could not save business: $e';
       });
     } finally {
       if (mounted) {
-        setState(() => _submitting = false);
+        setState(() => _isSaving = false);
       }
     }
   }
 
   @override
   Widget build(BuildContext context) {
-    final title = widget.isAddingAdditional
-        ? 'Add Local Business'
-        : 'Local Business Setup';
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
 
     return Scaffold(
-      appBar: AppBar(
-        title: Text(title),
-        leading: widget.isAddingAdditional
-            ? IconButton(
-                icon: const Icon(Icons.arrow_back),
-                onPressed: () => context.pop(),
-              )
-            : null,
-      ),
+      appBar: widget.isAdditionalBusiness
+          ? AppBar(title: const Text('Add Another Business'))
+          : null,
       body: SafeArea(
         child: Center(
           child: SingleChildScrollView(
             padding: const EdgeInsets.all(24),
             child: ConstrainedBox(
-              constraints: const BoxConstraints(maxWidth: 560),
+              constraints: const BoxConstraints(maxWidth: 720),
               child: Card(
                 child: Padding(
-                  padding: const EdgeInsets.all(24),
+                  padding: const EdgeInsets.all(28),
                   child: Form(
                     key: _formKey,
                     child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
-                        Text(
-                          'Silver Wholesale Manufacturing',
-                          style: Theme.of(context).textTheme.titleLarge
-                              ?.copyWith(fontWeight: FontWeight.w600),
-                        ),
-                        const SizedBox(height: 6),
-                        Text(
-                          'Offline-first local setup. All data is saved in SQLite on this device. Optional cloud sync is available in Settings.',
-                          style: Theme.of(context).textTheme.bodyMedium
-                              ?.copyWith(color: const Color(0xFF475569)),
-                        ),
-                        const SizedBox(height: 20),
-                        if (_error != null) ...[
-                          Container(
-                            padding: const EdgeInsets.all(12),
-                            decoration: BoxDecoration(
-                              color: const Color(0xFFFEF2F2),
-                              borderRadius: BorderRadius.circular(8),
-                              border: Border.all(
-                                color: const Color(0xFFFECACA),
-                              ),
-                            ),
-                            child: Text(
-                              _error!,
-                              style: const TextStyle(color: Color(0xFF991B1B)),
-                            ),
-                          ),
-                          const SizedBox(height: 16),
-                        ],
-                        TextFormField(
-                          controller: _businessNameCtrl,
-                          decoration: const InputDecoration(
-                            labelText: 'Business Name *',
-                            hintText: 'e.g. Shree Silver Manufacturers',
-                          ),
-                          validator: (v) => (v == null || v.trim().isEmpty)
-                              ? 'Enter business name'
-                              : null,
-                        ),
-                        const SizedBox(height: 12),
-                        TextFormField(
-                          controller: _ownerNameCtrl,
-                          decoration: const InputDecoration(
-                            labelText: 'Owner Name *',
-                          ),
-                          validator: (v) => (v == null || v.trim().isEmpty)
-                              ? 'Enter owner name'
-                              : null,
-                        ),
-                        const SizedBox(height: 12),
                         Row(
                           children: [
+                            Container(
+                              padding: const EdgeInsets.all(12),
+                              decoration: BoxDecoration(
+                                color: scheme.primary,
+                                borderRadius: BorderRadius.circular(12),
+                              ),
+                              child: Icon(
+                                Icons.diamond_outlined,
+                                color: scheme.onPrimary,
+                                size: 28,
+                              ),
+                            ),
+                            const SizedBox(width: 16),
                             Expanded(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Text(
+                                    widget.isAdditionalBusiness
+                                        ? 'New Business Profile'
+                                        : 'Silver Wholesale Setup',
+                                    style: theme.textTheme.headlineSmall
+                                        ?.copyWith(fontWeight: FontWeight.w700),
+                                  ),
+                                  const SizedBox(height: 4),
+                                  Text(
+                                    'Create your local business workspace. Works fully offline — no internet or paid account required.',
+                                    style: theme.textTheme.bodyMedium?.copyWith(
+                                      color: scheme.onSurfaceVariant,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ],
+                        ),
+                        const SizedBox(height: 24),
+                        const Divider(),
+                        const SizedBox(height: 20),
+                        Text(
+                          'Business & Owner Details',
+                          style: theme.textTheme.titleMedium?.copyWith(
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                        const SizedBox(height: 12),
+                        Wrap(
+                          spacing: 16,
+                          runSpacing: 16,
+                          children: [
+                            SizedBox(
+                              width: 310,
+                              child: TextFormField(
+                                controller: _businessNameCtrl,
+                                decoration: const InputDecoration(
+                                  labelText: 'Business / Shop Name *',
+                                  hintText: 'e.g., Shree Silver Works',
+                                ),
+                                validator: (v) => AppValidators.requiredText(
+                                  v,
+                                  fieldName: 'Business name',
+                                ),
+                              ),
+                            ),
+                            SizedBox(
+                              width: 310,
+                              child: TextFormField(
+                                controller: _ownerNameCtrl,
+                                decoration: const InputDecoration(
+                                  labelText: 'Owner Name *',
+                                ),
+                                validator: (v) => AppValidators.requiredText(
+                                  v,
+                                  fieldName: 'Owner name',
+                                ),
+                              ),
+                            ),
+                            SizedBox(
+                              width: 310,
+                              child: TextFormField(
+                                controller: _phoneCtrl,
+                                decoration: const InputDecoration(
+                                  labelText: 'Phone',
+                                ),
+                                keyboardType: TextInputType.phone,
+                              ),
+                            ),
+                            SizedBox(
+                              width: 310,
+                              child: TextFormField(
+                                controller: _emailCtrl,
+                                decoration: const InputDecoration(
+                                  labelText: 'Email (optional)',
+                                ),
+                                keyboardType: TextInputType.emailAddress,
+                                validator: AppValidators.optionalEmail,
+                              ),
+                            ),
+                            SizedBox(
+                              width: 310,
+                              child: TextFormField(
+                                controller: _gstinCtrl,
+                                textCapitalization:
+                                    TextCapitalization.characters,
+                                decoration: const InputDecoration(
+                                  labelText: 'GSTIN (optional)',
+                                ),
+                                validator: AppValidators.optionalGstin,
+                              ),
+                            ),
+                            SizedBox(
+                              width: 310,
                               child: TextFormField(
                                 controller: _cityCtrl,
                                 decoration: const InputDecoration(
@@ -199,121 +274,187 @@ class _BusinessSetupScreenState extends ConsumerState<BusinessSetupScreen> {
                                 ),
                               ),
                             ),
-                            const SizedBox(width: 12),
-                            Expanded(
+                            SizedBox(
+                              width: 310,
                               child: TextFormField(
-                                controller: _phoneCtrl,
+                                controller: _stateCtrl,
                                 decoration: const InputDecoration(
-                                  labelText: 'Phone',
+                                  labelText: 'State',
                                 ),
+                              ),
+                            ),
+                            SizedBox(
+                              width: 310,
+                              child: TextFormField(
+                                controller: _pinCodeCtrl,
+                                decoration: const InputDecoration(
+                                  labelText: 'PIN Code (optional)',
+                                ),
+                                keyboardType: TextInputType.number,
+                                validator: AppValidators.optionalPinCode,
                               ),
                             ),
                           ],
                         ),
                         const SizedBox(height: 16),
-                        const Divider(),
-                        const SizedBox(height: 12),
-                        Text(
-                          'Offline Invoice Numbering & Device Code',
-                          style: Theme.of(context).textTheme.titleSmall
-                              ?.copyWith(fontWeight: FontWeight.w600),
+                        TextFormField(
+                          controller: _addressCtrl,
+                          decoration: const InputDecoration(
+                            labelText: 'Business Address (optional)',
+                          ),
+                          maxLines: 2,
                         ),
-                        const SizedBox(height: 4),
-                        const Text(
-                          'Assign a unique code to each offline device (e.g., W1 for office PC, A1 for Android phone) so invoice numbers never collide.',
-                          style: TextStyle(
-                            fontSize: 12,
-                            color: Color(0xFF475569),
+                        const SizedBox(height: 24),
+                        Text(
+                          'Default Preferences (Configurable Anytime)',
+                          style: theme.textTheme.titleMedium?.copyWith(
+                            fontWeight: FontWeight.w600,
                           ),
                         ),
                         const SizedBox(height: 12),
-                        Row(
+                        Wrap(
+                          spacing: 16,
+                          runSpacing: 16,
                           children: [
-                            Expanded(
-                              child: TextFormField(
-                                controller: _deviceCodeCtrl,
-                                textCapitalization:
-                                    TextCapitalization.characters,
+                            SizedBox(
+                              width: 240,
+                              child: DropdownButtonFormField<WeightUnit>(
+                                initialValue: _weightUnit,
+                                isExpanded: true,
                                 decoration: const InputDecoration(
-                                  labelText: 'Device Code *',
-                                  hintText: 'W1 / A1',
+                                  labelText: 'Weight Unit',
                                 ),
-                                validator: (v) {
-                                  final code = (v ?? '').trim().toUpperCase();
-                                  if (!RegExp(
-                                    r'^[A-Z0-9_-]{1,12}$',
-                                  ).hasMatch(code)) {
-                                    return 'Use 1–12 A-Z, 0-9, _ or -';
+                                items: [
+                                  for (final unit in WeightUnit.values)
+                                    DropdownMenuItem(
+                                      value: unit,
+                                      child: Text(
+                                        unit.label,
+                                        overflow: TextOverflow.ellipsis,
+                                      ),
+                                    ),
+                                ],
+                                onChanged: (v) {
+                                  if (v != null) {
+                                    setState(() => _weightUnit = v);
                                   }
-                                  return null;
                                 },
                               ),
                             ),
-                            const SizedBox(width: 12),
-                            Expanded(
+                            SizedBox(
+                              width: 280,
+                              child: DropdownButtonFormField<RoundingPolicy>(
+                                initialValue: _roundingPolicy,
+                                isExpanded: true,
+                                decoration: const InputDecoration(
+                                  labelText: 'Rounding Policy',
+                                ),
+                                items: [
+                                  for (final p in RoundingPolicy.values)
+                                    DropdownMenuItem(
+                                      value: p,
+                                      child: Text(
+                                        p.label,
+                                        overflow: TextOverflow.ellipsis,
+                                      ),
+                                    ),
+                                ],
+                                onChanged: (v) {
+                                  if (v != null) {
+                                    setState(() => _roundingPolicy = v);
+                                  }
+                                },
+                              ),
+                            ),
+                            SizedBox(
+                              width: 180,
+                              child: TextFormField(
+                                controller: _defaultMarkupCtrl,
+                                decoration: const InputDecoration(
+                                  labelText: 'Default Markup %',
+                                ),
+                                keyboardType:
+                                    const TextInputType.numberWithOptions(
+                                      decimal: true,
+                                    ),
+                                validator: AppValidators.nonNegativePercent,
+                              ),
+                            ),
+                            SizedBox(
+                              width: 180,
                               child: TextFormField(
                                 controller: _invoicePrefixCtrl,
                                 textCapitalization:
                                     TextCapitalization.characters,
                                 decoration: const InputDecoration(
-                                  labelText: 'Invoice Prefix *',
-                                  hintText: 'INV',
+                                  labelText: 'Invoice Prefix',
                                 ),
-                                validator: (v) =>
-                                    (v == null || v.trim().isEmpty)
-                                    ? 'Required'
-                                    : null,
+                                validator: (v) => AppValidators.requiredText(
+                                  v,
+                                  fieldName: 'Invoice prefix',
+                                ),
+                              ),
+                            ),
+                            SizedBox(
+                              width: 220,
+                              child: TextFormField(
+                                controller: _deviceCodeCtrl,
+                                textCapitalization:
+                                    TextCapitalization.characters,
+                                decoration: const InputDecoration(
+                                  labelText: 'Device Series Code *',
+                                  helperText: 'Device-local (never synced)',
+                                ),
+                                validator: AppValidators.deviceSeriesCode,
                               ),
                             ),
                           ],
                         ),
                         const SizedBox(height: 12),
-                        TextFormField(
-                          controller: _deviceNameCtrl,
-                          decoration: const InputDecoration(
-                            labelText: 'Device Name *',
-                          ),
-                          validator: (v) => (v == null || v.trim().isEmpty)
-                              ? 'Enter device name'
-                              : null,
-                        ),
-                        const SizedBox(height: 12),
                         SwitchListTile(
                           contentPadding: EdgeInsets.zero,
-                          title: const Text('Enable GST Invoice Mode'),
+                          title: const Text('Enable GST billing by default'),
                           subtitle: const Text(
-                            'Configurable later in Settings — confirm GST rates & HSN with a qualified CA',
+                            'Both GST and non-GST modes stay configurable per invoice.',
                           ),
-                          value: _gstEnabled,
-                          onChanged: (v) => setState(() => _gstEnabled = v),
+                          value: _enableGst,
+                          onChanged: (v) => setState(() => _enableGst = v),
                         ),
-                        if (_gstEnabled) ...[
-                          const SizedBox(height: 8),
-                          TextFormField(
-                            controller: _gstinCtrl,
-                            textCapitalization: TextCapitalization.characters,
-                            decoration: const InputDecoration(
-                              labelText: 'GSTIN (optional)',
-                            ),
-                          ),
+                        if (_error != null) ...[
+                          const SizedBox(height: 12),
+                          Text(_error!, style: TextStyle(color: scheme.error)),
                         ],
-                        const SizedBox(height: 20),
-                        FilledButton.icon(
-                          onPressed: _submitting ? null : _submit,
-                          icon: _submitting
-                              ? const SizedBox(
-                                  width: 16,
-                                  height: 16,
-                                  child: CircularProgressIndicator(
-                                    strokeWidth: 2,
-                                  ),
-                                )
-                              : const Icon(Icons.check),
-                          label: Text(
-                            widget.isAddingAdditional
-                                ? 'Create Business'
-                                : 'Save & Enter Workspace',
-                          ),
+                        const SizedBox(height: 24),
+                        Row(
+                          mainAxisAlignment: MainAxisAlignment.end,
+                          children: [
+                            if (widget.isAdditionalBusiness) ...[
+                              OutlinedButton(
+                                onPressed: _isSaving
+                                    ? null
+                                    : () => context.pop(),
+                                child: const Text('Cancel'),
+                              ),
+                              const SizedBox(width: 12),
+                            ],
+                            FilledButton.icon(
+                              onPressed: _isSaving ? null : _submit,
+                              icon: _isSaving
+                                  ? const SizedBox(
+                                      width: 16,
+                                      height: 16,
+                                      child: CircularProgressIndicator(
+                                        strokeWidth: 2,
+                                      ),
+                                    )
+                                  : const Icon(Icons.check_circle_outline),
+                              label: Text(
+                                widget.isAdditionalBusiness
+                                    ? 'Create Business'
+                                    : 'Save & Open Dashboard',
+                              ),
+                            ),
+                          ],
                         ),
                       ],
                     ),

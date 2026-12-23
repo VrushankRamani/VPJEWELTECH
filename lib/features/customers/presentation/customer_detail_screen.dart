@@ -2,18 +2,19 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
-import '../../../core/providers/core_providers.dart';
-import '../../../core/services/statement_pdf_service.dart';
-import '../../../core/widgets/status_widgets.dart';
-import '../../../shared/models/precision_values.dart';
-import '../../../shared/repositories/app_settings_repository.dart';
+import '../../../app/theme/app_theme.dart';
+import '../../../core/services/pdf_service.dart';
+import '../../../core/utils/formatters.dart';
+import '../../../core/utils/precision.dart';
+import '../../../shared/models/customer.dart';
 import '../../billing/application/billing_providers.dart';
+import '../../business_setup/application/business_providers.dart';
 import '../../fine_silver/application/fine_silver_providers.dart';
+import '../../ledger/application/ledger_providers.dart';
 import '../../orders/application/order_providers.dart';
-import '../../orders/domain/order_models.dart';
 import '../../payments/application/payment_providers.dart';
 import '../application/customer_providers.dart';
-import '../domain/customer_models.dart';
+import 'customer_form_dialog.dart';
 
 class CustomerDetailScreen extends ConsumerWidget {
   const CustomerDetailScreen({super.key, required this.customerId});
@@ -25,74 +26,37 @@ class CustomerDetailScreen extends ConsumerWidget {
     WidgetRef ref,
     Customer customer,
   ) async {
-    final willActivate = !customer.isActive;
-    final confirmed = await showDialog<bool>(
-      context: context,
-      builder: (context) => AlertDialog(
-        title: Text(
-          willActivate ? 'Activate Customer?' : 'Deactivate Customer?',
-        ),
-        content: Text(
-          willActivate
-              ? '${customer.name} will appear in active customer lists.'
-              : '${customer.name} will be marked inactive without deleting history or ledger entries.',
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(context).pop(false),
-            child: const Text('Cancel'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.of(context).pop(true),
-            child: Text(willActivate ? 'Activate' : 'Deactivate'),
-          ),
-        ],
-      ),
-    );
-    if (confirmed != true) return;
-
-    final active = await ref.read(activeBusinessProvider.future);
-    if (active == null) return;
-    final deviceId = await ref
-        .read(appSettingsRepositoryProvider)
-        .getValue(AppSettingsRepository.keyDeviceId);
-
+    final nextActive = !customer.isActive;
+    final owner = await ref
+        .read(businessRepositoryProvider)
+        .getLocalOwnerProfile();
     await ref
         .read(customerRepositoryProvider)
         .setCustomerActive(
-          businessId: active.business.id,
+          businessId: customer.businessId,
           customerId: customer.id,
-          isActive: willActivate,
-          actorProfileId: active.profile.id,
-          deviceId: deviceId,
+          isActive: nextActive,
+          actorProfileId: owner?.id,
         );
-
-    ref.invalidate(customersListProvider);
     ref.invalidate(customerDetailProvider(customer.id));
-    ref.invalidate(pendingOutboxCountProvider);
-    ref.invalidate(businessAuditLogsProvider);
-
-    if (context.mounted) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text(
-            willActivate ? 'Customer activated.' : 'Customer deactivated.',
-          ),
-        ),
-      );
-    }
+    ref.invalidate(customersListProvider);
+    ref.invalidate(syncHealthProvider);
+    ref.invalidate(auditLogCountProvider);
   }
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
     final customerAsync = ref.watch(customerDetailProvider(customerId));
-    final ledgerAsync = ref.watch(customerLedgerEntriesProvider(customerId));
 
     return customerAsync.when(
       loading: () => const Center(child: CircularProgressIndicator()),
-      error: (err, _) => ErrorStateView(
-        message: 'Could not load customer: $err',
-        onRetry: () => ref.invalidate(customerDetailProvider(customerId)),
+      error: (err, _) => Center(
+        child: Text(
+          'Could not load customer: $err',
+          style: TextStyle(color: scheme.error),
+        ),
       ),
       data: (customer) {
         if (customer == null) {
@@ -100,125 +64,302 @@ class CustomerDetailScreen extends ConsumerWidget {
             child: Column(
               mainAxisSize: MainAxisSize.min,
               children: [
-                const Text('Customer not found in active business.'),
+                const Text('Customer not found in the active business.'),
                 const SizedBox(height: 12),
-                FilledButton(
+                OutlinedButton.icon(
                   onPressed: () => context.go('/customers'),
-                  child: const Text('Back to Customers'),
+                  icon: const Icon(Icons.arrow_back),
+                  label: const Text('Back to Customers'),
                 ),
               ],
             ),
           );
         }
 
-        final openingType = OpeningBalanceType.fromSignedPaise(
-          customer.openingBalancePaise,
-        );
+        final openingMoney = Money.fromPaise(customer.openingBalancePaise);
+        final openingLabel = customer.openingBalancePaise > 0
+            ? '${AppFormatters.money(openingMoney)} (customer owes)'
+            : customer.openingBalancePaise < 0
+            ? '${AppFormatters.money(Money.fromPaise(customer.openingBalancePaise.abs()))} (advance)'
+            : AppFormatters.money(Money.zero);
 
-        return DefaultTabController(
-          length: 6,
-          child: Column(
-            children: [
-              Padding(
-                padding: const EdgeInsets.fromLTRB(16, 12, 16, 8),
-                child: Row(
+        return SingleChildScrollView(
+          padding: const EdgeInsets.all(24),
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 960),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
                   children: [
                     IconButton(
                       tooltip: 'Back to Customers',
-                      onPressed: () => context.go('/customers'),
                       icon: const Icon(Icons.arrow_back),
+                      onPressed: () => context.go('/customers'),
                     ),
-                    const SizedBox(width: 4),
+                    const SizedBox(width: 8),
                     Expanded(
                       child: Column(
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
                           Text(
-                            customer.name,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: Theme.of(context).textTheme.titleLarge
-                                ?.copyWith(fontWeight: FontWeight.w600),
+                            customer.businessName,
+                            style: theme.textTheme.headlineSmall?.copyWith(
+                              fontWeight: FontWeight.w700,
+                            ),
                           ),
                           Text(
-                            '${customer.isActive ? 'Active' : 'Inactive'} • '
-                            '${customer.phone}',
-                            style: const TextStyle(
-                              fontSize: 12,
-                              color: Color(0xFF64748B),
+                            [
+                              if (customer.customerCode != null)
+                                'Code: ${customer.customerCode}',
+                              if (customer.city != null) customer.city!,
+                              customer.isActive ? 'Active' : 'Inactive',
+                            ].join(' • '),
+                            style: theme.textTheme.bodySmall?.copyWith(
+                              color: scheme.onSurfaceVariant,
                             ),
                           ),
                         ],
                       ),
                     ),
-                    IconButton(
-                      tooltip: 'Print or share INR customer statement PDF',
-                      onPressed: () async {
-                        final active = await ref.read(
-                          activeBusinessProvider.future,
-                        );
-                        if (active == null) return;
-                        final entries = await ref.read(
-                          customerLedgerEntriesProvider(customer.id).future,
-                        );
-                        await StatementPdfService.printCustomerStatement(
-                          businessName: active.business.name,
-                          businessGstin: active.business.gstin,
-                          businessAddress: active.business.address,
-                          customer: customer,
-                          entries: entries,
-                        );
-                      },
-                      icon: const Icon(Icons.picture_as_pdf_outlined, size: 20),
-                    ),
-                    const SizedBox(width: 4),
-                    IconButton(
-                      tooltip: customer.isActive
-                          ? 'Deactivate Customer'
-                          : 'Activate Customer',
-                      onPressed: () => _toggleActive(context, ref, customer),
-                      icon: Icon(
-                        customer.isActive
-                            ? Icons.pause_circle_outline
-                            : Icons.play_circle_outline,
-                        size: 20,
-                      ),
-                    ),
-                    const SizedBox(width: 4),
-                    FilledButton.icon(
+                    OutlinedButton.icon(
                       onPressed: () =>
-                          context.push('/customers/${customer.id}/edit'),
+                          showCustomerFormDialog(context, existing: customer),
                       icon: const Icon(Icons.edit_outlined, size: 18),
                       label: const Text('Edit'),
                     ),
+                    const SizedBox(width: 10),
+                    OutlinedButton.icon(
+                      onPressed: () => _toggleActive(context, ref, customer),
+                      icon: Icon(
+                        customer.isActive
+                            ? Icons.person_off_outlined
+                            : Icons.restore_outlined,
+                        size: 18,
+                      ),
+                      label: Text(
+                        customer.isActive ? 'Deactivate' : 'Reactivate',
+                      ),
+                    ),
                   ],
                 ),
-              ),
-              const TabBar(
-                isScrollable: true,
-                tabAlignment: TabAlignment.start,
-                tabs: [
-                  Tab(text: 'Overview'),
-                  Tab(text: 'Ledger'),
-                  Tab(text: 'Orders'),
-                  Tab(text: 'Invoices'),
-                  Tab(text: 'Payments'),
-                  Tab(text: 'Fine Silver'),
+                const SizedBox(height: 18),
+                Card(
+                  child: Padding(
+                    padding: const EdgeInsets.all(20),
+                    child: Wrap(
+                      spacing: 32,
+                      runSpacing: 16,
+                      children: [
+                        _DetailField(
+                          'Contact Person',
+                          customer.contactPerson ?? '—',
+                        ),
+                        _DetailField('Phone', customer.phone ?? '—'),
+                        _DetailField('Alt Phone', customer.altPhone ?? '—'),
+                        _DetailField('Email', customer.email ?? '—'),
+                        _DetailField('GSTIN', customer.gstin ?? '—'),
+                        _DetailField('Opening Balance', openingLabel),
+                        _DetailField(
+                          'Credit Limit',
+                          customer.creditLimitPaise == null
+                              ? 'Not set'
+                              : AppFormatters.money(
+                                  Money.fromPaise(customer.creditLimitPaise!),
+                                ),
+                        ),
+                        _DetailField(
+                          'Payment Terms',
+                          '${customer.paymentTermsDays} days',
+                        ),
+                        _DetailField(
+                          'Billing Address',
+                          [
+                                    customer.billingAddress,
+                                    customer.city,
+                                    customer.state,
+                                    customer.pinCode,
+                                  ]
+                                  .whereType<String>()
+                                  .where((s) => s.isNotEmpty)
+                                  .join(', ')
+                                  .isEmpty
+                              ? '—'
+                              : [
+                                      customer.billingAddress,
+                                      customer.city,
+                                      customer.state,
+                                      customer.pinCode,
+                                    ]
+                                    .whereType<String>()
+                                    .where((s) => s.isNotEmpty)
+                                    .join(', '),
+                        ),
+                        _DetailField(
+                          'Shipping Address (records only)',
+                          customer.shippingAddress ?? '—',
+                        ),
+                        _DetailField('Notes', customer.notes ?? '—'),
+                        _DetailField(
+                          'Sync Status',
+                          '${customer.syncStatus.label} (v${customer.version})',
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 12),
+                Container(
+                  padding: const EdgeInsets.all(12),
+                  decoration: BoxDecoration(
+                    color: AppTheme.warning.withValues(alpha: 0.08),
+                    borderRadius: BorderRadius.circular(8),
+                    border: Border.all(
+                      color: AppTheme.warning.withValues(alpha: 0.25),
+                    ),
+                  ),
+                  child: Text(
+                    'Note: Opening balance is a signed master value (+ customer owes, − advance). Phase 6 will reconcile it with ledger_entries without double-counting.',
+                    style: theme.textTheme.bodySmall?.copyWith(
+                      color: scheme.onSurfaceVariant,
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 22),
+                Text(
+                  'Orders',
+                  style: theme.textTheme.titleMedium?.copyWith(
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+                const SizedBox(height: 10),
+                _CustomerOrdersSection(customerId: customer.id),
+                const SizedBox(height: 22),
+                Text(
+                  'Fine Silver Account (Separate Metal Liability)',
+                  style: theme.textTheme.titleMedium?.copyWith(
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+                const SizedBox(height: 10),
+                _CustomerFineSilverSection(customerId: customer.id),
+                const SizedBox(height: 22),
+                Text(
+                  'Invoices',
+                  style: theme.textTheme.titleMedium?.copyWith(
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+                const SizedBox(height: 10),
+                _CustomerInvoicesSection(customerId: customer.id),
+                const SizedBox(height: 22),
+                Text(
+                  'Payments',
+                  style: theme.textTheme.titleMedium?.copyWith(
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+                const SizedBox(height: 10),
+                _CustomerPaymentsSection(customerId: customer.id),
+                const SizedBox(height: 22),
+                Row(
+                  children: [
+                    Expanded(
+                      child: Text(
+                        'Financial Ledger & Ageing',
+                        style: theme.textTheme.titleMedium?.copyWith(
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ),
+                    OutlinedButton.icon(
+                      onPressed: () async {
+                        final biz = ref.read(activeBusinessProvider);
+                        final entries = await ref
+                            .read(ledgerRepositoryProvider)
+                            .getCustomerLedger(
+                              businessId: customer.businessId,
+                              customerId: customer.id,
+                            );
+                        final closing = entries.isEmpty
+                            ? 0
+                            : entries.last.runningBalancePaise;
+                        const pdf = PdfService();
+                        final bytes = await pdf.buildCustomerStatementPdf(
+                          businessName: biz?.name ?? 'Business',
+                          businessAddress: biz?.address,
+                          customerName: customer.businessName,
+                          entries: entries,
+                          closingBalancePaise: closing,
+                        );
+                        await pdf.printPdf(
+                          bytes,
+                          name: 'statement_${customer.businessName}.pdf',
+                        );
+                      },
+                      icon: const Icon(Icons.picture_as_pdf_outlined, size: 16),
+                      label: const Text('Statement PDF'),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 10),
+                _CustomerLedgerSection(customerId: customer.id),
+              ],
+            ),
+          ),
+        );
+      },
+    );
+  }
+}
+
+class _CustomerOrdersSection extends ConsumerWidget {
+  const _CustomerOrdersSection({required this.customerId});
+  final String customerId;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final ordersAsync = ref.watch(customerOrdersProvider(customerId));
+    return ordersAsync.when(
+      loading: () => const Padding(
+        padding: EdgeInsets.all(12),
+        child: CircularProgressIndicator(),
+      ),
+      error: (e, _) => Text('Could not load orders: $e'),
+      data: (orders) {
+        if (orders.isEmpty) {
+          return Card(
+            child: Padding(
+              padding: const EdgeInsets.all(16),
+              child: Row(
+                children: [
+                  const Expanded(
+                    child: Text('No orders recorded for this customer yet.'),
+                  ),
+                  TextButton(
+                    onPressed: () => context.go('/orders'),
+                    child: const Text('Go to Orders'),
+                  ),
                 ],
               ),
-              const Divider(height: 1),
-              Expanded(
-                child: TabBarView(
-                  children: [
-                    _OverviewTab(customer: customer, openingType: openingType),
-                    _LedgerTab(ledgerAsync: ledgerAsync),
-                    _CustomerOrdersTab(customerId: customer.id),
-                    _CustomerInvoicesTab(customerId: customer.id),
-                    _CustomerPaymentsTab(customerId: customer.id),
-                    _CustomerFineSilverTab(customerId: customer.id),
-                  ],
+            ),
+          );
+        }
+        return Card(
+          child: Column(
+            children: [
+              for (final order in orders)
+                ListTile(
+                  title: Text(
+                    '${order.orderNumber} • ${order.status.label}',
+                    style: const TextStyle(fontWeight: FontWeight.w600),
+                  ),
+                  subtitle: Text(
+                    '${order.orderDate} • Target: ${AppFormatters.weightGrams(Weight.fromMilligrams(order.totalTargetWeightMg))} • Produced: ${AppFormatters.weightGrams(Weight.fromMilligrams(order.totalProducedWeightMg))}',
+                  ),
+                  trailing: const Icon(Icons.chevron_right),
+                  onTap: () => context.go('/orders'),
                 ),
-              ),
             ],
           ),
         );
@@ -227,151 +368,57 @@ class CustomerDetailScreen extends ConsumerWidget {
   }
 }
 
-class _OverviewTab extends StatelessWidget {
-  const _OverviewTab({required this.customer, required this.openingType});
-
-  final Customer customer;
-  final OpeningBalanceType openingType;
+class _CustomerFineSilverSection extends ConsumerWidget {
+  const _CustomerFineSilverSection({required this.customerId});
+  final String customerId;
 
   @override
-  Widget build(BuildContext context) {
-    final balMoney = MoneyPaise(customer.outstandingPaise.abs());
-    final balLabel = customer.outstandingPaise > 0
-        ? '${balMoney.formatInr()} (Receivable / Dr)'
-        : customer.outstandingPaise < 0
-        ? '${balMoney.formatInr()} (Advance / Cr)'
-        : '₹0.00 (Settled)';
-
-    return SingleChildScrollView(
-      padding: const EdgeInsets.all(20),
-      child: Center(
-        child: ConstrainedBox(
-          constraints: const BoxConstraints(maxWidth: 760),
-          child: Card(
-            child: Padding(
-              padding: const EdgeInsets.all(20),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  _DetailRow('Business / Name', customer.name),
-                  _DetailRow('Contact Person', customer.contactPerson ?? '—'),
-                  _DetailRow('Mobile', customer.phone),
-                  _DetailRow('Alternate Phone', customer.alternatePhone ?? '—'),
-                  _DetailRow('Email', customer.email ?? '—'),
-                  _DetailRow('GSTIN', customer.gstin ?? '—'),
-                  _DetailRow('Billing Address', customer.billingAddress ?? '—'),
-                  _DetailRow('City', customer.city ?? '—'),
-                  _DetailRow('State', customer.state ?? '—'),
-                  _DetailRow('PIN Code', customer.pinCode ?? '—'),
-                  const Divider(height: 24),
-                  _DetailRow('Current Ledger Balance', balLabel),
-                  _DetailRow(
-                    'Opening Balance',
-                    '${MoneyPaise(customer.openingBalancePaise.abs()).formatInr()} (${openingType.label})',
-                  ),
-                  _DetailRow(
-                    'Credit Limit',
-                    customer.creditLimitPaise == null
-                        ? 'Not set'
-                        : MoneyPaise(customer.creditLimitPaise!).formatInr(),
-                  ),
-                  _DetailRow(
-                    'Payment Terms',
-                    customer.paymentTermsDays == null
-                        ? 'Business default'
-                        : '${customer.paymentTermsDays} day(s)',
-                  ),
-                  _DetailRow('Notes', customer.notes ?? '—'),
-                  const Divider(height: 24),
-                  _DetailRow('Created At (UTC)', customer.createdAt),
-                  _DetailRow('Last Updated (UTC)', customer.updatedAt),
-                ],
-              ),
-            ),
-          ),
-        ),
+  Widget build(BuildContext context, WidgetRef ref) {
+    final lotsAsync = ref.watch(customerFineSilverDepositsProvider(customerId));
+    return lotsAsync.when(
+      loading: () => const Padding(
+        padding: EdgeInsets.all(12),
+        child: CircularProgressIndicator(),
       ),
-    );
-  }
-}
-
-class _LedgerTab extends StatelessWidget {
-  const _LedgerTab({required this.ledgerAsync});
-
-  final AsyncValue<List<CustomerLedgerEntry>> ledgerAsync;
-
-  @override
-  Widget build(BuildContext context) {
-    return ledgerAsync.when(
-      loading: () => const Center(child: CircularProgressIndicator()),
-      error: (err, _) => ErrorStateView(message: 'Failed to load ledger: $err'),
-      data: (entries) {
-        if (entries.isEmpty) {
-          return const Center(
+      error: (e, _) => Text('Could not load fine-silver lots: $e'),
+      data: (lots) {
+        if (lots.isEmpty) {
+          return Card(
             child: Padding(
-              padding: EdgeInsets.all(24),
-              child: Text(
-                'No ledger entries yet. Invoices, payments, credit notes, and reversals arrive in Phases 5–6.',
-                textAlign: TextAlign.center,
-                style: TextStyle(color: Color(0xFF64748B)),
+              padding: const EdgeInsets.all(16),
+              child: Row(
+                children: [
+                  const Expanded(
+                    child: Text(
+                      'No fine-silver deposit lots for this customer.',
+                    ),
+                  ),
+                  TextButton(
+                    onPressed: () => context.go('/fine-silver'),
+                    child: const Text('Go to Fine Silver'),
+                  ),
+                ],
               ),
             ),
           );
         }
-
-        var runningPaise = 0;
-        return SingleChildScrollView(
-          padding: const EdgeInsets.all(16),
-          child: Card(
-            clipBehavior: Clip.antiAlias,
-            child: SingleChildScrollView(
-              scrollDirection: Axis.horizontal,
-              child: DataTable(
-                columns: const [
-                  DataColumn(label: Text('Date (UTC)')),
-                  DataColumn(label: Text('Type')),
-                  DataColumn(label: Text('Description')),
-                  DataColumn(label: Text('Debit'), numeric: true),
-                  DataColumn(label: Text('Credit'), numeric: true),
-                  DataColumn(label: Text('Running Balance'), numeric: true),
-                ],
-                rows: [
-                  for (final e in entries)
-                    () {
-                      runningPaise += e.debitPaise - e.creditPaise;
-                      final bal = MoneyPaise(runningPaise.abs()).formatInr();
-                      final balSuffix = runningPaise > 0
-                          ? ' Dr'
-                          : runningPaise < 0
-                          ? ' Cr'
-                          : '';
-                      return DataRow(
-                        cells: [
-                          DataCell(Text(e.entryDate.split('T').first)),
-                          DataCell(Text(e.entryType)),
-                          DataCell(Text(e.description ?? '—')),
-                          DataCell(
-                            Text(e.debitPaise > 0 ? e.debit.formatInr() : '—'),
-                          ),
-                          DataCell(
-                            Text(
-                              e.creditPaise > 0 ? e.credit.formatInr() : '—',
-                            ),
-                          ),
-                          DataCell(
-                            Text(
-                              '$bal$balSuffix',
-                              style: const TextStyle(
-                                fontWeight: FontWeight.w600,
-                              ),
-                            ),
-                          ),
-                        ],
-                      );
-                    }(),
-                ],
-              ),
-            ),
+        return Card(
+          child: Column(
+            children: [
+              for (final d in lots)
+                ListTile(
+                  title: Text(
+                    '${d.receiptNumber} • ${d.status.label}',
+                    style: const TextStyle(fontWeight: FontWeight.w600),
+                  ),
+                  subtitle: Text(
+                    'Remaining: ${AppFormatters.weightGrams(Weight.fromMilligrams(d.remainingFineWeightMg))} • '
+                    'Accepted: ${AppFormatters.money(Money.fromPaise(d.acceptedValuePaise))}',
+                  ),
+                  trailing: const Icon(Icons.chevron_right),
+                  onTap: () => context.go('/fine-silver'),
+                ),
+            ],
           ),
         );
       },
@@ -379,287 +426,198 @@ class _LedgerTab extends StatelessWidget {
   }
 }
 
-class _CustomerOrdersTab extends ConsumerWidget {
-  const _CustomerOrdersTab({required this.customerId});
+class _CustomerInvoicesSection extends ConsumerWidget {
+  const _CustomerInvoicesSection({required this.customerId});
   final String customerId;
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    final async = ref.watch(
-      ordersListProvider((
-        searchQuery: '',
-        statusFilter: OrderStatusFilter.all,
-        sortOption: OrderSortOption.dateDesc,
-        fromDate: null,
-        toDate: null,
-      )),
-    );
-    return async.when(
-      loading: () => const Center(child: CircularProgressIndicator()),
-      error: (e, _) => ErrorStateView(message: 'Failed to load orders: $e'),
-      data: (allOrders) {
-        final orders = allOrders
-            .where((o) => o.customerId == customerId)
-            .toList();
-        if (orders.isEmpty) {
-          return const Center(
-            child: Text(
-              'No wholesale orders placed by this customer yet.',
-              style: TextStyle(color: Color(0xFF64748B)),
-            ),
-          );
-        }
-        return ListView.separated(
-          padding: const EdgeInsets.all(16),
-          itemCount: orders.length,
-          separatorBuilder: (_, _) => const SizedBox(height: 8),
-          itemBuilder: (context, i) {
-            final o = orders[i];
-            return Card(
-              child: ListTile(
-                onTap: () => context.push('/orders/${o.id}'),
-                title: Text(
-                  o.orderNumber,
-                  style: const TextStyle(fontWeight: FontWeight.w600),
-                ),
-                subtitle: Text(
-                  '${o.orderDate.substring(0, 10)} • ${o.status.label} • ${WeightMg(o.totalWeightMg).formatGrams(trimTrailingZeros: true)}',
-                ),
-                trailing: Column(
-                  mainAxisAlignment: MainAxisAlignment.center,
-                  crossAxisAlignment: CrossAxisAlignment.end,
-                  children: [
-                    Text(
-                      MoneyPaise(o.orderTotalPaise).formatInr(),
-                      style: const TextStyle(fontWeight: FontWeight.w600),
-                    ),
-                    Text(
-                      o.isRateLocked ? 'Rate Locked' : 'Draft Rate',
-                      style: const TextStyle(
-                        fontSize: 11,
-                        color: Color(0xFF64748B),
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-            );
-          },
-        );
-      },
-    );
-  }
-}
-
-class _CustomerInvoicesTab extends ConsumerWidget {
-  const _CustomerInvoicesTab({required this.customerId});
-  final String customerId;
-
-  @override
-  Widget build(BuildContext context, WidgetRef ref) {
-    final async = ref.watch(customerInvoicesProvider(customerId));
-    return async.when(
-      loading: () => const Center(child: CircularProgressIndicator()),
-      error: (e, _) => ErrorStateView(message: 'Failed to load invoices: $e'),
+    final invoicesAsync = ref.watch(customerInvoicesProvider(customerId));
+    return invoicesAsync.when(
+      loading: () => const Padding(
+        padding: EdgeInsets.all(12),
+        child: CircularProgressIndicator(),
+      ),
+      error: (e, _) => Text('Could not load invoices: $e'),
       data: (invoices) {
         if (invoices.isEmpty) {
-          return const Center(
-            child: Text(
-              'No invoices issued to this customer yet.',
-              style: TextStyle(color: Color(0xFF64748B)),
+          return Card(
+            child: Padding(
+              padding: const EdgeInsets.all(16),
+              child: Row(
+                children: [
+                  const Expanded(
+                    child: Text('No invoices recorded for this customer yet.'),
+                  ),
+                  TextButton(
+                    onPressed: () => context.go('/billing'),
+                    child: const Text('Go to Billing'),
+                  ),
+                ],
+              ),
             ),
           );
         }
-        return ListView.separated(
-          padding: const EdgeInsets.all(16),
-          itemCount: invoices.length,
-          separatorBuilder: (_, _) => const SizedBox(height: 8),
-          itemBuilder: (context, i) {
-            final inv = invoices[i];
-            return Card(
-              child: ListTile(
-                onTap: () => context.push('/billing/${inv.id}'),
-                title: Text(
-                  inv.invoiceNumber,
-                  style: const TextStyle(fontWeight: FontWeight.w600),
+        return Card(
+          child: Column(
+            children: [
+              for (final inv in invoices)
+                ListTile(
+                  title: Text(
+                    '${inv.invoiceNumber} • ${inv.status.label}',
+                    style: const TextStyle(fontWeight: FontWeight.w600),
+                  ),
+                  subtitle: Text(
+                    '${inv.invoiceDate} • ${AppFormatters.money(Money.fromPaise(inv.totalPaise))}',
+                  ),
+                  trailing: const Icon(Icons.chevron_right),
+                  onTap: () => context.go('/billing'),
                 ),
-                subtitle: Text(
-                  '${inv.invoiceDate.substring(0, 10)} • ${inv.invoiceType.label} • ${inv.status.label}',
-                ),
-                trailing: Column(
-                  mainAxisAlignment: MainAxisAlignment.center,
-                  crossAxisAlignment: CrossAxisAlignment.end,
-                  children: [
-                    Text(
-                      inv.grandTotal.formatInr(),
-                      style: const TextStyle(fontWeight: FontWeight.w600),
-                    ),
-                    Text(
-                      'Due: ${inv.balanceDue.formatInr()}',
-                      style: const TextStyle(
-                        fontSize: 11.5,
-                        color: Color(0xFF64748B),
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-            );
-          },
+            ],
+          ),
         );
       },
     );
   }
 }
 
-class _CustomerPaymentsTab extends ConsumerWidget {
-  const _CustomerPaymentsTab({required this.customerId});
+class _CustomerPaymentsSection extends ConsumerWidget {
+  const _CustomerPaymentsSection({required this.customerId});
   final String customerId;
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    final async = ref.watch(customerPaymentsProvider(customerId));
-    return async.when(
-      loading: () => const Center(child: CircularProgressIndicator()),
-      error: (e, _) => ErrorStateView(message: 'Failed to load payments: $e'),
+    final paymentsAsync = ref.watch(customerPaymentsProvider(customerId));
+    return paymentsAsync.when(
+      loading: () => const Padding(
+        padding: EdgeInsets.all(12),
+        child: CircularProgressIndicator(),
+      ),
+      error: (e, _) => Text('Could not load payments: $e'),
       data: (payments) {
         if (payments.isEmpty) {
-          return const Center(
-            child: Text(
-              'No payments recorded for this customer yet.',
-              style: TextStyle(color: Color(0xFF64748B)),
+          return Card(
+            child: Padding(
+              padding: const EdgeInsets.all(16),
+              child: Row(
+                children: [
+                  const Expanded(child: Text('No payments recorded yet.')),
+                  TextButton(
+                    onPressed: () => context.go('/payments'),
+                    child: const Text('Go to Payments'),
+                  ),
+                ],
+              ),
             ),
           );
         }
-        return ListView.separated(
-          padding: const EdgeInsets.all(16),
-          itemCount: payments.length,
-          separatorBuilder: (_, _) => const SizedBox(height: 8),
-          itemBuilder: (context, i) {
-            final p = payments[i];
-            return Card(
-              child: ListTile(
-                title: Text(
-                  p.paymentNumber,
-                  style: const TextStyle(fontWeight: FontWeight.w600),
+        return Card(
+          child: Column(
+            children: [
+              for (final p in payments)
+                ListTile(
+                  title: Text(
+                    '${p.paymentNumber} • ${p.method.label} • ${p.status.label}',
+                    style: const TextStyle(fontWeight: FontWeight.w600),
+                  ),
+                  subtitle: Text(
+                    '${p.paymentDate} • ${AppFormatters.money(Money.fromPaise(p.amountPaise))}',
+                  ),
                 ),
-                subtitle: Text(
-                  '${p.paymentDate.substring(0, 10)} • ${p.method.label} • ${p.status.label}',
-                ),
-                trailing: Text(
-                  p.amount.formatInr(),
+            ],
+          ),
+        );
+      },
+    );
+  }
+}
+
+class _CustomerLedgerSection extends ConsumerWidget {
+  const _CustomerLedgerSection({required this.customerId});
+  final String customerId;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final ledgerAsync = ref.watch(customerLedgerProvider(customerId));
+    return ledgerAsync.when(
+      loading: () => const Padding(
+        padding: EdgeInsets.all(12),
+        child: CircularProgressIndicator(),
+      ),
+      error: (e, _) => Text('Could not load ledger: $e'),
+      data: (entries) {
+        if (entries.isEmpty) {
+          return const Card(
+            child: Padding(
+              padding: EdgeInsets.all(16),
+              child: Text('No ledger entries yet.'),
+            ),
+          );
+        }
+        final closing = entries.last.runningBalancePaise;
+        return Card(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Padding(
+                padding: const EdgeInsets.all(14),
+                child: Text(
+                  'Closing Balance: ${AppFormatters.money(Money.fromPaise(closing))}'
+                  '${closing > 0
+                      ? ' (Due)'
+                      : closing < 0
+                      ? ' (Advance)'
+                      : ' (Clear)'}',
                   style: const TextStyle(fontWeight: FontWeight.w700),
                 ),
               ),
-            );
-          },
-        );
-      },
-    );
-  }
-}
-
-class _CustomerFineSilverTab extends ConsumerWidget {
-  const _CustomerFineSilverTab({required this.customerId});
-  final String customerId;
-
-  @override
-  Widget build(BuildContext context, WidgetRef ref) {
-    final balAsync = ref.watch(customerMetalBalanceProvider(customerId));
-    final lotsAsync = ref.watch(customerFineSilverDepositsProvider(customerId));
-    return lotsAsync.when(
-      loading: () => const Center(child: CircularProgressIndicator()),
-      error: (e, _) =>
-          ErrorStateView(message: 'Failed to load fine silver: $e'),
-      data: (lots) {
-        final metalBal = balAsync.value ?? 0;
-        return ListView(
-          padding: const EdgeInsets.all(16),
-          children: [
-            Card(
-              child: Padding(
-                padding: const EdgeInsets.all(16),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    const Text(
-                      'Customer-Owned Fine Silver Balance (Separate from Cash Dues)',
-                      style: TextStyle(
-                        fontSize: 12,
-                        color: Color(0xFF64748B),
-                        fontWeight: FontWeight.w500,
-                      ),
-                    ),
-                    const SizedBox(height: 4),
-                    Text(
-                      WeightMg(metalBal).formatGrams(trimTrailingZeros: true),
-                      style: const TextStyle(
-                        fontSize: 20,
-                        fontWeight: FontWeight.w700,
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-            ),
-            const SizedBox(height: 10),
-            if (lots.isEmpty)
-              const Padding(
-                padding: EdgeInsets.all(16),
-                child: Text(
-                  'No fine silver deposits recorded for this customer yet.',
-                  style: TextStyle(color: Color(0xFF64748B)),
-                ),
-              )
-            else
-              for (final l in lots)
-                Card(
-                  child: ListTile(
-                    title: Text(
-                      '${l.depositNumber} • ${l.ownershipMode.label}',
-                      style: const TextStyle(fontWeight: FontWeight.w600),
-                    ),
-                    subtitle: Text(
-                      'Gross: ${l.grossWeight.formatGrams(trimTrailingZeros: true)} • '
-                      'Fine: ${l.fineWeight.formatGrams(trimTrailingZeros: true)} • '
-                      'Remaining: ${l.remainingFineWeight.formatGrams(trimTrailingZeros: true)}',
-                    ),
+              const Divider(),
+              for (final e in entries)
+                ListTile(
+                  dense: true,
+                  title: Text('${e.entryDate} • ${e.description}'),
+                  subtitle: Text(
+                    '${e.entryType.label} • Dr: ${AppFormatters.money(Money.fromPaise(e.debitPaise))} • '
+                    'Cr: ${AppFormatters.money(Money.fromPaise(e.creditPaise))}',
+                  ),
+                  trailing: Text(
+                    AppFormatters.money(Money.fromPaise(e.runningBalancePaise)),
+                    style: const TextStyle(fontWeight: FontWeight.w600),
                   ),
                 ),
-          ],
+            ],
+          ),
         );
       },
     );
   }
 }
 
-class _DetailRow extends StatelessWidget {
-  const _DetailRow(this.label, this.value);
+class _DetailField extends StatelessWidget {
+  const _DetailField(this.label, this.value);
 
   final String label;
   final String value;
 
   @override
   Widget build(BuildContext context) {
-    return Padding(
-      padding: const EdgeInsets.symmetric(vertical: 6),
-      child: Row(
+    final theme = Theme.of(context);
+    return SizedBox(
+      width: 260,
+      child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          SizedBox(
-            width: 190,
-            child: Text(
-              label,
-              style: const TextStyle(
-                color: Color(0xFF64748B),
-                fontWeight: FontWeight.w500,
-              ),
+          Text(
+            label,
+            style: theme.textTheme.labelSmall?.copyWith(
+              color: theme.colorScheme.onSurfaceVariant,
             ),
           ),
-          Expanded(
-            child: Text(
-              value,
-              style: const TextStyle(fontWeight: FontWeight.w500),
+          const SizedBox(height: 3),
+          Text(
+            value,
+            style: theme.textTheme.bodyMedium?.copyWith(
+              fontWeight: FontWeight.w500,
             ),
           ),
         ],

@@ -1,54 +1,95 @@
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
-import '../../../core/providers/core_providers.dart';
+import '../../../shared/models/product.dart';
+import '../../../shared/repositories/product_repository.dart';
+import '../../business_setup/application/business_providers.dart';
 import '../data/sqlite_product_repository.dart';
-import '../domain/product_models.dart';
-import '../domain/product_repository.dart';
 
 final productRepositoryProvider = Provider<ProductRepository>((ref) {
-  final db = ref.watch(appDatabaseProvider);
-  return SqliteProductRepository(db.db);
+  return SqliteProductRepository(
+    database: ref.watch(appDatabaseProvider),
+    idGenerator: ref.watch(idGeneratorProvider),
+    clock: ref.watch(appClockProvider),
+    mutationRecorder: ref.watch(mutationRecorderProvider),
+  );
 });
 
-typedef ProductListQuery = ({
-  String searchQuery,
-  String? categoryId,
-  ProductStatusFilter statusFilter,
-  ProductSortOption sortOption,
+class ProductFilterState {
+  const ProductFilterState({
+    this.searchQuery = '',
+    this.categoryId,
+    this.isActive = true,
+  });
+
+  final String searchQuery;
+  final String? categoryId;
+
+  /// `true` = active only, `false` = inactive only, `null` = all.
+  final bool? isActive;
+
+  ProductFilterState copyWith({
+    String? searchQuery,
+    String? categoryId,
+    bool clearCategory = false,
+    bool? isActive,
+    bool clearActive = false,
+  }) => ProductFilterState(
+    searchQuery: searchQuery ?? this.searchQuery,
+    categoryId: clearCategory ? null : (categoryId ?? this.categoryId),
+    isActive: clearActive ? null : (isActive ?? this.isActive),
+  );
+}
+
+final productFilterProvider =
+    NotifierProvider<ProductFilterNotifier, ProductFilterState>(
+      ProductFilterNotifier.new,
+    );
+
+class ProductFilterNotifier extends Notifier<ProductFilterState> {
+  @override
+  ProductFilterState build() => const ProductFilterState();
+
+  void setSearch(String query) {
+    state = state.copyWith(searchQuery: query);
+  }
+
+  void setCategory(String? categoryId) {
+    if (categoryId == null || categoryId.isEmpty) {
+      state = state.copyWith(clearCategory: true);
+    } else {
+      state = state.copyWith(categoryId: categoryId);
+    }
+  }
+
+  void setActiveFilter(bool? isActive) {
+    if (isActive == null) {
+      state = state.copyWith(clearActive: true);
+    } else {
+      state = state.copyWith(isActive: isActive);
+    }
+  }
+}
+
+final productCategoriesProvider = FutureProvider<List<ProductCategory>>((
+  ref,
+) async {
+  final businessId = ref.watch(activeBusinessIdProvider).value;
+  if (businessId == null) return const [];
+  return ref
+      .watch(productRepositoryProvider)
+      .listCategories(businessId: businessId);
 });
 
-final productCategoriesProvider = FutureProvider.autoDispose
-    .family<List<ProductCategory>, bool>((ref, includeInactive) async {
-      final active = await ref.watch(activeBusinessProvider.future);
-      if (active == null) return const [];
-      return ref
-          .watch(productRepositoryProvider)
-          .listCategories(
-            businessId: active.business.id,
-            includeInactive: includeInactive,
-          );
-    });
-
-final productsListProvider = FutureProvider.autoDispose
-    .family<List<Product>, ProductListQuery>((ref, query) async {
-      final active = await ref.watch(activeBusinessProvider.future);
-      if (active == null) return const [];
-      return ref
-          .watch(productRepositoryProvider)
-          .listProducts(
-            businessId: active.business.id,
-            searchQuery: query.searchQuery,
-            categoryId: query.categoryId,
-            statusFilter: query.statusFilter,
-            sortOption: query.sortOption,
-          );
-    });
-
-final productDetailProvider = FutureProvider.autoDispose
-    .family<Product?, String>((ref, productId) async {
-      final active = await ref.watch(activeBusinessProvider.future);
-      if (active == null) return null;
-      return ref
-          .watch(productRepositoryProvider)
-          .getProductById(businessId: active.business.id, productId: productId);
-    });
+final productsListProvider = FutureProvider<List<Product>>((ref) async {
+  final businessId = ref.watch(activeBusinessIdProvider).value;
+  if (businessId == null) return const [];
+  final filter = ref.watch(productFilterProvider);
+  return ref
+      .watch(productRepositoryProvider)
+      .listProducts(
+        businessId: businessId,
+        searchQuery: filter.searchQuery,
+        categoryId: filter.categoryId,
+        isActive: filter.isActive,
+      );
+});

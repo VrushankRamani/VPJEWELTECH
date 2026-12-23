@@ -1,339 +1,281 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
-import '../../../app/theme/app_theme.dart';
-import '../../../core/providers/core_providers.dart';
-import '../../../core/widgets/status_widgets.dart';
-import '../../../shared/models/precision_values.dart';
-import '../../../shared/repositories/app_settings_repository.dart';
+import '../../../core/utils/formatters.dart';
+import '../../../core/utils/precision.dart';
+import '../../../core/utils/validators.dart';
+import '../../../shared/models/packing_record.dart';
+import '../../business_setup/application/business_providers.dart';
+import '../../orders/application/order_providers.dart';
 import '../application/packing_providers.dart';
-import '../domain/packing_models.dart';
+import '../data/sqlite_packing_repository.dart';
 
-/// Internal packing & readiness screen (NO courier, LR, or delivery tracking).
-class PackingScreen extends ConsumerWidget {
+/// Simple readiness and packing screen.
+///
+/// Explicitly contains NO transporter, LR, courier, GPS, route, or
+/// delivery-tracking fields.
+class PackingScreen extends ConsumerStatefulWidget {
   const PackingScreen({super.key});
 
-  Future<void> _openPackDialog(
-    BuildContext context,
-    WidgetRef ref,
-    PackableOutputSummary output,
-  ) async {
-    final qtyCtrl = TextEditingController(text: '${output.remainingQty}');
-    final weightCtrl = TextEditingController(
-      text: output.remainingWeight
-          .formatGrams(trimTrailingZeros: true)
-          .replaceAll(' g', ''),
-    );
-    final packetCtrl = TextEditingController(text: '1');
-    final notesCtrl = TextEditingController();
-    var status = PackingStatus.completed;
+  @override
+  ConsumerState<PackingScreen> createState() => _PackingScreenState();
+}
+
+class _PackingScreenState extends ConsumerState<PackingScreen> {
+  Future<void> _showPackingDialog() async {
+    final businessId = ref.read(activeBusinessIdProvider).value;
+    if (businessId == null) return;
+    final orders = await ref
+        .read(orderRepositoryProvider)
+        .listOrders(businessId: businessId);
+    if (!mounted) return;
+    if (orders.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Create an order before packing.')),
+      );
+      return;
+    }
+
     final formKey = GlobalKey<FormState>();
-    String? error;
+    String orderId = orders.first.id;
+    var status = PackingStatus.packed;
+    final qtyCtrl = TextEditingController(text: '0');
+    final wtCtrl = TextEditingController();
+    final packetsCtrl = TextEditingController();
+    final notesCtrl = TextEditingController();
 
     await showDialog<void>(
       context: context,
-      builder: (dialogContext) => StatefulBuilder(
-        builder: (context, setDialogState) {
-          return AlertDialog(
-            title: Text('Pack ${output.productName}'),
-            content: SizedBox(
-              width: 420,
-              child: SingleChildScrollView(
-                child: Form(
-                  key: formKey,
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    crossAxisAlignment: CrossAxisAlignment.stretch,
+      barrierDismissible: false,
+      builder: (dialogCtx) => StatefulBuilder(
+        builder: (dialogCtx, setDialogState) => AlertDialog(
+          title: const Text('Record Packing / Ready Status'),
+          content: SizedBox(
+            width: 500,
+            child: Form(
+              key: formKey,
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  DropdownButtonFormField<String>(
+                    initialValue: orderId,
+                    isExpanded: true,
+                    decoration: const InputDecoration(labelText: 'Order *'),
+                    items: [
+                      for (final o in orders)
+                        DropdownMenuItem(
+                          value: o.id,
+                          child: Text(
+                            '${o.orderNumber} — ${o.customerName ?? ''}',
+                          ),
+                        ),
+                    ],
+                    onChanged: (v) {
+                      if (v != null) setDialogState(() => orderId = v);
+                    },
+                  ),
+                  const SizedBox(height: 12),
+                  DropdownButtonFormField<PackingStatus>(
+                    initialValue: status,
+                    isExpanded: true,
+                    decoration: const InputDecoration(labelText: 'Status'),
+                    items: const [
+                      DropdownMenuItem(
+                        value: PackingStatus.ready,
+                        child: Text('Ready for Packing'),
+                      ),
+                      DropdownMenuItem(
+                        value: PackingStatus.packed,
+                        child: Text('Packed'),
+                      ),
+                    ],
+                    onChanged: (v) {
+                      if (v != null) setDialogState(() => status = v);
+                    },
+                  ),
+                  const SizedBox(height: 12),
+                  Wrap(
+                    spacing: 12,
+                    runSpacing: 12,
                     children: [
-                      Text(
-                        'Batch: ${output.batchNumber}\n'
-                        'Remaining unpacked: ${output.remainingQty} pcs • '
-                        '${output.remainingWeight.formatGrams(trimTrailingZeros: true)}',
-                        style: const TextStyle(
-                          fontSize: 12.5,
-                          color: AppTheme.textSecondary,
+                      SizedBox(
+                        width: 145,
+                        child: TextFormField(
+                          controller: qtyCtrl,
+                          decoration: const InputDecoration(
+                            labelText: 'Packed Qty',
+                          ),
+                          keyboardType: TextInputType.number,
+                          validator: (v) => AppValidators.nonNegativeInt(
+                            v,
+                            fieldName: 'Packed qty',
+                          ),
                         ),
                       ),
-                      const SizedBox(height: 10),
-                      if (error != null) ...[
-                        Text(
-                          error!,
-                          style: const TextStyle(color: AppTheme.dangerColor),
-                        ),
-                        const SizedBox(height: 8),
-                      ],
-                      TextFormField(
-                        controller: qtyCtrl,
-                        keyboardType: TextInputType.number,
-                        decoration: const InputDecoration(
-                          labelText: 'Packed Quantity (pcs)',
-                        ),
-                      ),
-                      const SizedBox(height: 10),
-                      TextFormField(
-                        controller: weightCtrl,
-                        keyboardType: const TextInputType.numberWithOptions(
-                          decimal: true,
-                        ),
-                        decoration: const InputDecoration(
-                          labelText: 'Packed Gross Weight (g)',
+                      SizedBox(
+                        width: 165,
+                        child: TextFormField(
+                          controller: wtCtrl,
+                          decoration: const InputDecoration(
+                            labelText: 'Packed Wt (g) *',
+                          ),
+                          validator: (v) {
+                            final req = AppValidators.requiredText(
+                              v,
+                              fieldName: 'Packed weight',
+                            );
+                            if (req != null) return req;
+                            return AppValidators.optionalNonNegativeAmount(
+                              v,
+                              fieldName: 'Packed weight',
+                            );
+                          },
                         ),
                       ),
-                      const SizedBox(height: 10),
-                      TextFormField(
-                        controller: packetCtrl,
-                        keyboardType: TextInputType.number,
-                        decoration: const InputDecoration(
-                          labelText: 'Packet Count (optional)',
+                      SizedBox(
+                        width: 145,
+                        child: TextFormField(
+                          controller: packetsCtrl,
+                          decoration: const InputDecoration(
+                            labelText: 'Packets / Boxes',
+                          ),
+                          keyboardType: TextInputType.number,
                         ),
-                      ),
-                      const SizedBox(height: 10),
-                      DropdownButtonFormField<PackingStatus>(
-                        isExpanded: true,
-                        initialValue: status,
-                        decoration: const InputDecoration(
-                          labelText: 'Packing Status',
-                        ),
-                        items: [
-                          for (final s in PackingStatus.values)
-                            DropdownMenuItem(value: s, child: Text(s.label)),
-                        ],
-                        onChanged: (v) {
-                          if (v != null) setDialogState(() => status = v);
-                        },
-                      ),
-                      const SizedBox(height: 10),
-                      TextFormField(
-                        controller: notesCtrl,
-                        maxLines: 2,
-                        decoration: const InputDecoration(labelText: 'Notes'),
                       ),
                     ],
                   ),
-                ),
+                  const SizedBox(height: 12),
+                  TextFormField(
+                    controller: notesCtrl,
+                    decoration: const InputDecoration(
+                      labelText: 'Packing Notes (optional)',
+                    ),
+                    maxLines: 2,
+                  ),
+                ],
               ),
             ),
-            actions: [
-              TextButton(
-                onPressed: () => Navigator.of(dialogContext).pop(),
-                child: const Text('Cancel'),
-              ),
-              FilledButton(
-                onPressed: () async {
-                  if (!formKey.currentState!.validate()) return;
-                  try {
-                    final active = await ref.read(
-                      activeBusinessProvider.future,
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(dialogCtx).pop(),
+              child: const Text('Cancel'),
+            ),
+            FilledButton(
+              onPressed: () async {
+                if (!formKey.currentState!.validate()) return;
+                final owner = await ref
+                    .read(businessRepositoryProvider)
+                    .getLocalOwnerProfile();
+                final today = DateTime.now()
+                    .toUtc()
+                    .toIso8601String()
+                    .substring(0, 10);
+                await ref
+                    .read(packingRepositoryProvider)
+                    .recordPacking(
+                      RecordPackingInput(
+                        businessId: businessId,
+                        orderId: orderId,
+                        packedDate: today,
+                        packedQuantity: int.tryParse(qtyCtrl.text.trim()) ?? 0,
+                        packedWeightMg: Weight.fromGramsString(
+                          wtCtrl.text,
+                        ).milligrams,
+                        packetCount: packetsCtrl.text.trim().isEmpty
+                            ? null
+                            : int.tryParse(packetsCtrl.text.trim()),
+                        status: status,
+                        notes: notesCtrl.text,
+                        packedBy: owner?.fullName,
+                      ),
+                      actorProfileId: owner?.id,
                     );
-                    if (active == null) return;
-                    final deviceId = await ref
-                        .read(appSettingsRepositoryProvider)
-                        .getValue(AppSettingsRepository.keyDeviceId);
-                    await ref
-                        .read(packingRepositoryProvider)
-                        .createPackingRecord(
-                          businessId: active.business.id,
-                          input: CreatePackingInput(
-                            productionOutputId: output.outputId,
-                            packedQty: int.tryParse(qtyCtrl.text.trim()) ?? 0,
-                            packedGrossWeightMg: weightCtrl.text.trim().isEmpty
-                                ? 0
-                                : WeightMg.parseGrams(
-                                    weightCtrl.text,
-                                  ).milligrams,
-                            packetCount: packetCtrl.text.trim().isEmpty
-                                ? null
-                                : int.tryParse(packetCtrl.text.trim()),
-                            status: status,
-                            notes: notesCtrl.text,
-                          ),
-                          actorProfileId: active.profile.id,
-                          deviceId: deviceId,
-                        );
-                    ref.invalidate(packableOutputsProvider);
-                    ref.invalidate(packingRecordsProvider);
-                    ref.invalidate(pendingOutboxCountProvider);
-                    ref.invalidate(businessAuditLogsProvider);
-                    if (dialogContext.mounted) {
-                      Navigator.of(dialogContext).pop();
-                    }
-                  } catch (e) {
-                    setDialogState(() => error = '$e');
-                  }
-                },
-                child: const Text('Save Packing'),
-              ),
-            ],
-          );
-        },
+                ref.invalidate(packingRecordsProvider);
+                ref.invalidate(ordersListProvider);
+                ref.invalidate(syncHealthProvider);
+                ref.invalidate(auditLogCountProvider);
+                if (!dialogCtx.mounted) return;
+                Navigator.of(dialogCtx).pop();
+              },
+              child: const Text('Save Record'),
+            ),
+          ],
+        ),
       ),
     );
     qtyCtrl.dispose();
-    weightCtrl.dispose();
-    packetCtrl.dispose();
+    wtCtrl.dispose();
+    packetsCtrl.dispose();
     notesCtrl.dispose();
   }
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
-    final outputsAsync = ref.watch(packableOutputsProvider);
+  Widget build(BuildContext context) {
     final recordsAsync = ref.watch(packingRecordsProvider);
-
-    return DefaultTabController(
-      length: 2,
+    return Padding(
+      padding: const EdgeInsets.all(20),
       child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          const Material(
-            color: Colors.white,
-            child: TabBar(
-              tabs: [
-                Tab(text: 'Awaiting Packing'),
-                Tab(text: 'Packing History'),
-              ],
-            ),
+          Row(
+            children: [
+              const Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      'Packing & Ready Status',
+                      style: TextStyle(
+                        fontSize: 18,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                    Text(
+                      'Simple readiness & packing record only — no transporter, LR, or delivery tracking.',
+                      style: TextStyle(fontSize: 12.5),
+                    ),
+                  ],
+                ),
+              ),
+              FilledButton.icon(
+                onPressed: _showPackingDialog,
+                icon: const Icon(Icons.add, size: 18),
+                label: const Text('Record Packing'),
+              ),
+            ],
           ),
-          const Divider(height: 1),
+          const SizedBox(height: 14),
           Expanded(
-            child: TabBarView(
-              children: [
-                outputsAsync.when(
-                  loading: () =>
-                      const Center(child: CircularProgressIndicator()),
-                  error: (e, _) =>
-                      ErrorStateView(message: 'Failed to load outputs: $e'),
-                  data: (outputs) {
-                    if (outputs.isEmpty) {
-                      return const Center(
-                        child: Padding(
-                          padding: EdgeInsets.all(24),
-                          child: Text(
-                            'No completed manufacturing outputs waiting for packing yet.',
-                            textAlign: TextAlign.center,
-                            style: TextStyle(color: AppTheme.textSecondary),
-                          ),
+            child: recordsAsync.when(
+              loading: () => const Center(child: CircularProgressIndicator()),
+              error: (e, _) => Center(child: Text('Error loading records: $e')),
+              data: (records) {
+                if (records.isEmpty) {
+                  return const Center(child: Text('No packing records yet.'));
+                }
+                return ListView.separated(
+                  itemCount: records.length,
+                  separatorBuilder: (_, _) => const SizedBox(height: 8),
+                  itemBuilder: (context, idx) {
+                    final r = records[idx];
+                    return Card(
+                      child: ListTile(
+                        title: Text(
+                          '${r.orderNumber ?? 'Order'} • ${r.status.label}',
+                          style: const TextStyle(fontWeight: FontWeight.w600),
                         ),
-                      );
-                    }
-                    return ListView.separated(
-                      padding: const EdgeInsets.all(16),
-                      itemCount: outputs.length,
-                      separatorBuilder: (_, _) => const SizedBox(height: 8),
-                      itemBuilder: (context, i) {
-                        final o = outputs[i];
-                        return Card(
-                          child: ListTile(
-                            title: Text(
-                              '${o.batchNumber} • ${o.productName}',
-                              style: const TextStyle(
-                                fontWeight: FontWeight.w600,
-                              ),
-                            ),
-                            subtitle: Text(
-                              'Manufactured: ${o.manufacturedQty} pcs (${o.manufacturedWeight.formatGrams(trimTrailingZeros: true)}) • '
-                              'Packed: ${o.packedQty} pcs • '
-                              'Remaining: ${o.remainingQty} pcs (${o.remainingWeight.formatGrams(trimTrailingZeros: true)})',
-                            ),
-                            trailing: o.isFullyPacked
-                                ? const Text(
-                                    'Fully Packed',
-                                    style: TextStyle(
-                                      color: AppTheme.successColor,
-                                      fontWeight: FontWeight.w600,
-                                    ),
-                                  )
-                                : FilledButton(
-                                    onPressed: () =>
-                                        _openPackDialog(context, ref, o),
-                                    child: const Text('Pack'),
-                                  ),
-                          ),
-                        );
-                      },
+                        subtitle: Text(
+                          '${r.packedDate} • ${AppFormatters.weightGrams(Weight.fromMilligrams(r.packedWeightMg))}'
+                          ' • Qty: ${r.packedQuantity}'
+                          '${r.packetCount == null ? '' : ' • Packets: ${r.packetCount}'}'
+                          '${r.notes == null ? '' : ' • ${r.notes}'}',
+                        ),
+                      ),
                     );
                   },
-                ),
-                recordsAsync.when(
-                  loading: () =>
-                      const Center(child: CircularProgressIndicator()),
-                  error: (e, _) =>
-                      ErrorStateView(message: 'Failed to load history: $e'),
-                  data: (records) {
-                    if (records.isEmpty) {
-                      return const Center(
-                        child: Text(
-                          'No packing records yet.',
-                          style: TextStyle(color: AppTheme.textSecondary),
-                        ),
-                      );
-                    }
-                    return ListView.separated(
-                      padding: const EdgeInsets.all(16),
-                      itemCount: records.length,
-                      separatorBuilder: (_, _) => const SizedBox(height: 8),
-                      itemBuilder: (context, i) {
-                        final r = records[i];
-                        return Card(
-                          child: ListTile(
-                            title: Text(
-                              '${r.packingNumber} • ${r.productName}',
-                              style: const TextStyle(
-                                fontWeight: FontWeight.w600,
-                              ),
-                            ),
-                            subtitle: Text(
-                              '${r.batchNumber} • Qty: ${r.packedQty} pcs • '
-                              'Wt: ${r.packedWeight.formatGrams(trimTrailingZeros: true)} • '
-                              'Packets: ${r.packetCount ?? '-'} • ${r.status.label}',
-                            ),
-                            trailing: r.status == PackingStatus.completed
-                                ? const Icon(
-                                    Icons.check_circle_outline,
-                                    color: AppTheme.successColor,
-                                    size: 20,
-                                  )
-                                : PopupMenuButton<PackingStatus>(
-                                    tooltip: 'Update packing status',
-                                    onSelected: (next) async {
-                                      final active = await ref.read(
-                                        activeBusinessProvider.future,
-                                      );
-                                      if (active == null) return;
-                                      final deviceId = await ref
-                                          .read(appSettingsRepositoryProvider)
-                                          .getValue(
-                                            AppSettingsRepository.keyDeviceId,
-                                          );
-                                      await ref
-                                          .read(packingRepositoryProvider)
-                                          .updatePackingStatus(
-                                            businessId: active.business.id,
-                                            packingId: r.id,
-                                            status: next,
-                                            actorProfileId: active.profile.id,
-                                            deviceId: deviceId,
-                                          );
-                                      ref.invalidate(packingRecordsProvider);
-                                      ref.invalidate(businessAuditLogsProvider);
-                                      ref.invalidate(
-                                        pendingOutboxCountProvider,
-                                      );
-                                    },
-                                    itemBuilder: (context) => [
-                                      for (final s in PackingStatus.values)
-                                        if (s != r.status)
-                                          PopupMenuItem(
-                                            value: s,
-                                            child: Text('Mark ${s.label}'),
-                                          ),
-                                    ],
-                                  ),
-                          ),
-                        );
-                      },
-                    );
-                  },
-                ),
-              ],
+                );
+              },
             ),
           ),
         ],

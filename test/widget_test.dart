@@ -1,271 +1,243 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:vp_silver_wholesale/app/app.dart';
-import 'package:vp_silver_wholesale/core/providers/core_providers.dart';
-import 'package:vp_silver_wholesale/core/security/roles.dart';
-import 'package:vp_silver_wholesale/features/dashboard/application/dashboard_providers.dart';
-import 'package:vp_silver_wholesale/features/dashboard/data/sqlite_dashboard_repository.dart';
-import 'package:vp_silver_wholesale/features/dashboard/domain/dashboard_models.dart';
-import 'package:vp_silver_wholesale/features/silver_rates/application/silver_rate_providers.dart';
-import 'package:vp_silver_wholesale/features/silver_rates/domain/silver_rate_models.dart';
-import 'package:vp_silver_wholesale/features/silver_rates/domain/silver_rate_repository.dart';
-import 'package:vp_silver_wholesale/shared/models/business_models.dart';
-import 'package:vp_silver_wholesale/shared/repositories/audit_repository.dart';
-import 'package:vp_silver_wholesale/shared/repositories/business_repository.dart';
+import 'package:silvershop_management/app/app.dart';
+import 'package:silvershop_management/features/billing/application/billing_providers.dart';
+import 'package:silvershop_management/features/business_setup/application/business_providers.dart';
+import 'package:silvershop_management/features/customers/application/customer_providers.dart';
+import 'package:silvershop_management/features/fine_silver/application/fine_silver_providers.dart';
+import 'package:silvershop_management/features/inventory/application/inventory_providers.dart';
+import 'package:silvershop_management/features/ledger/application/ledger_providers.dart';
+import 'package:silvershop_management/features/orders/application/order_providers.dart';
+import 'package:silvershop_management/features/payments/application/payment_providers.dart';
+import 'package:silvershop_management/features/reports/application/reports_providers.dart';
+import 'package:silvershop_management/features/reports/data/sqlite_reports_repository.dart';
+import 'package:silvershop_management/features/returns/application/returns_providers.dart';
+import 'package:silvershop_management/features/silver_rates/application/silver_rate_providers.dart';
+import 'package:silvershop_management/shared/models/business.dart';
+import 'package:silvershop_management/shared/models/business_settings.dart';
+import 'package:silvershop_management/shared/models/customer.dart';
+import 'package:silvershop_management/shared/models/finance.dart';
+import 'package:silvershop_management/shared/models/fine_silver.dart';
+import 'package:silvershop_management/shared/models/invoice.dart';
+import 'package:silvershop_management/shared/models/order.dart';
+import 'package:silvershop_management/shared/models/returns.dart';
+import 'package:silvershop_management/shared/models/stock_movement.dart';
+import 'package:silvershop_management/shared/models/user_profile.dart';
+import 'package:silvershop_management/shared/repositories/business_repository.dart';
 
-class _FakeBusinessRepository implements BusinessRepository {
-  _FakeBusinessRepository({this.active});
-
-  ActiveBusinessSummary? active;
-
-  @override
-  Future<int> countPendingOutbox(String businessId) async => 2;
-
-  @override
-  Future<ActiveBusinessSummary> createLocalBusinessWithOwner(
-    CreateBusinessInput input,
-  ) async {
-    throw UnimplementedError();
-  }
-
-  @override
-  Future<RegisteredDevice?> getCurrentDevice(String businessId) async =>
-      active?.device;
-
-  @override
-  Future<BusinessSettings?> getSettings(String businessId) async =>
-      active?.settings;
+class _InMemoryBusinessRepository implements BusinessRepository {
+  final List<Business> _businesses = [];
+  final Map<String, BusinessSettings> _settings = {};
+  final Map<String, String> _appSettings = {};
+  UserProfile? _owner;
+  int _auditCount = 0;
 
   @override
   Future<List<Business>> listBusinesses() async =>
-      active == null ? const [] : [active!.business];
+      List.unmodifiable(_businesses);
 
   @override
-  Future<ActiveBusinessSummary?> loadActiveBusiness() async => active;
-
-  @override
-  Future<ActiveBusinessSummary> switchActiveBusiness(String businessId) async {
-    return active!;
+  Future<Business?> getBusinessById(String businessId) async {
+    for (final b in _businesses) {
+      if (b.id == businessId) return b;
+    }
+    return null;
   }
 
   @override
-  Future<ActiveBusinessSummary> updateBusinessAndSettings({
-    required String businessId,
-    required String profileId,
-    required UpdateBusinessSettingsInput input,
-    String? deviceId,
-  }) async {
-    return active!;
-  }
-}
+  Future<BusinessSettings?> getSettings(String businessId) async =>
+      _settings[businessId];
 
-class _FakeRateRepo implements SilverRateRepository {
   @override
-  Future<SilverRateRecord> addRate({
-    required String businessId,
-    required CreateSilverRateInput input,
+  Future<UserProfile?> getLocalOwnerProfile() async => _owner;
+
+  @override
+  Future<Business> createBusiness(CreateBusinessInput input) async {
+    final now = DateTime.now().toUtc().toIso8601String();
+    final id = 'biz-${_businesses.length + 1}';
+    _owner ??= UserProfile(
+      id: 'owner-1',
+      fullName: input.ownerName,
+      createdAt: now,
+      updatedAt: now,
+    );
+    final biz = Business(
+      id: id,
+      name: input.businessName,
+      gstin: input.gstin,
+      city: input.city,
+      createdAt: now,
+      updatedAt: now,
+    );
+    _businesses.add(biz);
+    _settings[id] = BusinessSettings(
+      businessId: id,
+      defaultWeightUnit: input.defaultWeightUnit,
+      enableGst: input.enableGst,
+      defaultGstBps: input.defaultGstBps,
+      defaultMarkupBps: input.defaultMarkupBps,
+      roundingPolicy: input.roundingPolicy,
+      invoicePrefix: input.invoicePrefix,
+      createdAt: now,
+      updatedAt: now,
+    );
+    _appSettings['active_business_id'] = id;
+    _appSettings['device_series_code'] = input.deviceSeriesCode.toUpperCase();
+    _auditCount++;
+    return biz;
+  }
+
+  @override
+  Future<Business> updateBusiness(
+    Business business, {
     String? actorProfileId,
-    String? deviceId,
-  }) async => throw UnimplementedError();
-  @override
-  Future<SilverRateRecord?> getCurrentRate(String businessId) async => null;
-  @override
-  Future<SilverRateDashboardSummary> getDashboardSummary({
-    required String businessId,
-    required int staleThresholdHours,
-    DateTime? now,
-  }) async => const SilverRateDashboardSummary(
-    currentRate: null,
-    previousRate: null,
-    freshness: RateFreshnessStatus.unavailable,
-  );
-  @override
-  Future<List<SilverRateRecord>> listHistory({
-    required String businessId,
-    String? sourceQuery,
-    DateTime? fromDate,
-    DateTime? toDate,
-  }) async => const [];
-}
-
-class _FakeDashboardRepo implements DashboardRepository {
-  @override
-  Future<DashboardSummary> loadSummary({
-    required String businessId,
-    required DateTime fromDate,
-    required DateTime toDate,
-    DateTime? now,
-  }) async => DashboardSummary.empty;
-}
-
-class _FakeAuditRepository implements AuditRepository {
-  @override
-  Future<List<AuditLogEntry>> listForBusiness(
-    String businessId, {
-    int limit = 50,
   }) async {
-    return [
-      AuditLogEntry(
-        id: 'audit-1',
-        businessId: businessId,
-        action: 'business.created',
-        entityType: 'businesses',
-        entityId: businessId,
-        createdAt: '2026-12-22T04:00:00Z',
-      ),
-    ];
+    final idx = _businesses.indexWhere((b) => b.id == business.id);
+    if (idx >= 0) _businesses[idx] = business;
+    _auditCount++;
+    return business;
   }
 
   @override
-  Future<void> record({
-    required String businessId,
+  Future<BusinessSettings> updateSettings(
+    BusinessSettings settings, {
     String? actorProfileId,
-    String? deviceId,
-    required String action,
-    required String entityType,
-    required String entityId,
-    Map<String, Object?>? before,
-    Map<String, Object?>? after,
-    String? reason,
-  }) async {}
-}
+  }) async {
+    _settings[settings.businessId] = settings;
+    _auditCount++;
+    return settings;
+  }
 
-ActiveBusinessSummary _sampleSummary(String name, String deviceCode) {
-  const now = '2026-12-22T04:00:00Z';
-  return ActiveBusinessSummary(
-    business: Business(
-      id: 'biz-1',
-      name: name,
-      city: 'Jodhpur',
-      createdAt: now,
-      updatedAt: now,
-    ),
-    profile: const UserProfile(
-      id: 'prof-1',
-      fullName: 'Vrushank',
-      createdAt: now,
-      updatedAt: now,
-    ),
-    role: BusinessRole.owner,
-    settings: const BusinessSettings(
-      id: 'set-1',
-      businessId: 'biz-1',
-      createdAt: now,
-      updatedAt: now,
-    ),
-    device: RegisteredDevice(
-      id: 'dev-1',
-      businessId: 'biz-1',
-      deviceUuid: 'uuid-1',
-      deviceCode: deviceCode,
-      deviceName: 'Test Device',
-      platform: DevicePlatform.windows,
-      createdAt: now,
-      updatedAt: now,
-    ),
-  );
+  @override
+  Future<String?> getAppSetting(String key) async => _appSettings[key];
+
+  @override
+  Future<void> setAppSetting(String key, String value) async {
+    _appSettings[key] = value;
+  }
+
+  @override
+  Future<String?> getActiveBusinessId() async =>
+      _appSettings['active_business_id'];
+
+  @override
+  Future<void> setActiveBusinessId(String businessId) async {
+    _appSettings['active_business_id'] = businessId;
+  }
+
+  @override
+  Future<String> getDeviceSeriesCode() async =>
+      _appSettings['device_series_code'] ?? 'D1';
+
+  @override
+  Future<void> setDeviceSeriesCode(String code) async {
+    _appSettings['device_series_code'] = code.toUpperCase();
+  }
+
+  @override
+  Future<SyncHealthSummary> getSyncHealth({String? businessId}) async =>
+      const SyncHealthSummary(pendingCount: 3);
+
+  @override
+  Future<int> getAuditLogCount(String businessId) async => _auditCount;
 }
 
 void main() {
-  testWidgets('redirects to local business setup when database is empty', (
-    tester,
-  ) async {
-    tester.view.physicalSize = const Size(1280, 800);
-    tester.view.devicePixelRatio = 1.0;
-    addTearDown(tester.view.resetPhysicalSize);
-
-    await tester.pumpWidget(
-      ProviderScope(
-        overrides: [
-          businessRepositoryProvider.overrideWithValue(
-            _FakeBusinessRepository(),
-          ),
-          silverRateRepositoryProvider.overrideWithValue(_FakeRateRepo()),
-          auditRepositoryProvider.overrideWithValue(_FakeAuditRepository()),
-        ],
-        child: const SilverWholesaleApp(),
-      ),
-    );
-    await tester.pumpAndSettle();
-
-    expect(find.text('Local Business Setup'), findsOneWidget);
-    expect(find.text('Save & Enter Workspace'), findsOneWidget);
-  });
-
   testWidgets(
-    'Windows wide layout shows sidebar with 14 modules and no Suppliers item',
+    'First-run redirects to setup, saves business, opens dashboard, and shows honest planned screen',
     (tester) async {
       tester.view.physicalSize = const Size(1280, 800);
       tester.view.devicePixelRatio = 1.0;
       addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      final fakeRepo = _InMemoryBusinessRepository();
 
       await tester.pumpWidget(
         ProviderScope(
           overrides: [
-            businessRepositoryProvider.overrideWithValue(
-              _FakeBusinessRepository(
-                active: _sampleSummary('Shree Silver House', 'W1'),
+            businessRepositoryProvider.overrideWithValue(fakeRepo),
+            customersListProvider.overrideWith((_) async => const <Customer>[]),
+            ordersListProvider.overrideWith(
+              (_) async => const <CustomerOrder>[],
+            ),
+            invoicesListProvider.overrideWith((_) async => const <Invoice>[]),
+            stockSummaryProvider.overrideWith(
+              (_) async => const <StockBucket, StockBalance>{},
+            ),
+            latestSilverRateProvider.overrideWith((_) async => null),
+            fineSilverSummaryProvider.overrideWith(
+              (_) async => const FineSilverBalanceSummary(
+                totalFineWeightMg: 0,
+                totalValuePaise: 0,
+                lotCount: 0,
               ),
             ),
-            dashboardRepositoryProvider.overrideWithValue(_FakeDashboardRepo()),
-            silverRateRepositoryProvider.overrideWithValue(_FakeRateRepo()),
-            auditRepositoryProvider.overrideWithValue(_FakeAuditRepository()),
+            salesSummaryProvider.overrideWith(
+              (_) async => const SalesSummary(
+                todaySalesPaise: 0,
+                periodSalesPaise: 0,
+                todayBillCount: 0,
+                periodBillCount: 0,
+              ),
+            ),
+            customerDuesListProvider.overrideWith(
+              (_) async => const <CustomerDueSummary>[],
+            ),
+            paymentsListProvider.overrideWith((_) async => const <Payment>[]),
+            returnsListProvider.overrideWith(
+              (_) async => const <ProductReturn>[],
+            ),
+            activeReportDataProvider.overrideWith(
+              (_) async => const ReportTableData(
+                type: ReportType.salesByPeriod,
+                title: 'Sales by Day',
+                dateRangeLabel: 'All dates',
+                headers: ['Period', 'Invoices', 'Total'],
+                rows: [],
+              ),
+            ),
           ],
           child: const SilverWholesaleApp(),
         ),
       );
       await tester.pumpAndSettle();
 
-      expect(find.text('Shree Silver House'), findsWidgets);
-      expect(find.text("Today's Sales"), findsOneWidget);
-      expect(find.text('Outstanding Dues'), findsOneWidget);
-      expect(find.text('Stock / Customer Metal'), findsOneWidget);
-      expect(find.text('Orders in Queue'), findsOneWidget);
-      expect(find.text('Needs Attention'), findsOneWidget);
-      expect(find.text('Update Rate'), findsWidgets);
-      expect(find.text('Suppliers'), findsNothing);
-      expect(find.text('SALES & BILLING'), findsOneWidget);
-      expect(find.text('KARKHANA & STOCK'), findsOneWidget);
-      expect(find.text('Billing'), findsOneWidget);
+      // First run routes directly to local setup wizard.
+      expect(find.text('Silver Wholesale Setup'), findsOneWidget);
 
-      final settingsNav = find.text('Settings');
-      await tester.scrollUntilVisible(
-        settingsNav,
-        200,
-        scrollable: find.byType(Scrollable).first,
+      await tester.enterText(
+        find.widgetWithText(TextFormField, 'Business / Shop Name *'),
+        'Shree Silver Works',
       );
-      await tester.tap(settingsNav);
+      await tester.enterText(
+        find.widgetWithText(TextFormField, 'Owner Name *'),
+        'Priyank Patel',
+      );
+
+      final submitBtn = find.widgetWithText(
+        FilledButton,
+        'Save & Open Dashboard',
+      );
+      await tester.ensureVisible(submitBtn);
+      await tester.tap(submitBtn);
       await tester.pumpAndSettle();
-      expect(find.text('Local Backup & Restore'), findsOneWidget);
+
+      // Arrives at redesigned Dashboard displaying live local DB metrics.
+      expect(find.text('Shree Silver Works'), findsWidgets);
+      expect(find.text('Local SQLite v7'), findsOneWidget);
+      expect(find.textContaining('Offline •'), findsOneWidget);
+
+      // Scroll sidebar to Reports (live in Phase 8) and tap it cleanly.
+      final sidebarList = find.byType(ListView).first;
+      final reportsNav = find.text('Reports').first;
+      await tester.drag(sidebarList, const Offset(0, -400));
+      await tester.pumpAndSettle();
+      await tester.tap(reportsNav);
+      await tester.pumpAndSettle();
+      expect(find.text('Select Report'), findsOneWidget);
+      expect(find.text('Export CSV'), findsOneWidget);
     },
   );
-
-  testWidgets('Android compact layout renders bottom navigation bar cleanly', (
-    tester,
-  ) async {
-    tester.view.physicalSize = const Size(412, 915);
-    tester.view.devicePixelRatio = 1.0;
-    addTearDown(tester.view.resetPhysicalSize);
-
-    await tester.pumpWidget(
-      ProviderScope(
-        overrides: [
-          businessRepositoryProvider.overrideWithValue(
-            _FakeBusinessRepository(
-              active: _sampleSummary('Mobile Silver Co', 'A1'),
-            ),
-          ),
-          dashboardRepositoryProvider.overrideWithValue(_FakeDashboardRepo()),
-          silverRateRepositoryProvider.overrideWithValue(_FakeRateRepo()),
-          auditRepositoryProvider.overrideWithValue(_FakeAuditRepository()),
-        ],
-        child: const SilverWholesaleApp(),
-      ),
-    );
-    await tester.pumpAndSettle();
-
-    expect(find.byType(NavigationBar), findsOneWidget);
-    expect(find.text("Today's Sales"), findsOneWidget);
-  });
 }

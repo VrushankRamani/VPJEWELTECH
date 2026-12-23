@@ -1,52 +1,79 @@
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
-import '../../../core/providers/core_providers.dart';
+import '../../../shared/models/customer.dart';
+import '../../../shared/repositories/customer_repository.dart';
+import '../../business_setup/application/business_providers.dart';
 import '../data/sqlite_customer_repository.dart';
-import '../domain/customer_models.dart';
-import '../domain/customer_repository.dart';
 
 final customerRepositoryProvider = Provider<CustomerRepository>((ref) {
-  final db = ref.watch(appDatabaseProvider);
-  return SqliteCustomerRepository(db.db);
+  return SqliteCustomerRepository(
+    database: ref.watch(appDatabaseProvider),
+    idGenerator: ref.watch(idGeneratorProvider),
+    clock: ref.watch(appClockProvider),
+    mutationRecorder: ref.watch(mutationRecorderProvider),
+  );
 });
 
-typedef CustomerListQuery = ({
-  String searchQuery,
-  CustomerStatusFilter statusFilter,
-  CustomerSortOption sortOption,
+class CustomerFilterState {
+  const CustomerFilterState({this.searchQuery = '', this.isActive = true});
+
+  final String searchQuery;
+
+  /// `true` = active only, `false` = inactive only, `null` = all.
+  final bool? isActive;
+
+  CustomerFilterState copyWith({
+    String? searchQuery,
+    bool? isActive,
+    bool clearActive = false,
+  }) => CustomerFilterState(
+    searchQuery: searchQuery ?? this.searchQuery,
+    isActive: clearActive ? null : (isActive ?? this.isActive),
+  );
+}
+
+final customerFilterProvider =
+    NotifierProvider<CustomerFilterNotifier, CustomerFilterState>(
+      CustomerFilterNotifier.new,
+    );
+
+class CustomerFilterNotifier extends Notifier<CustomerFilterState> {
+  @override
+  CustomerFilterState build() => const CustomerFilterState();
+
+  void setSearch(String query) {
+    state = state.copyWith(searchQuery: query);
+  }
+
+  void setActiveFilter(bool? isActive) {
+    if (isActive == null) {
+      state = state.copyWith(clearActive: true);
+    } else {
+      state = state.copyWith(isActive: isActive);
+    }
+  }
+}
+
+final customersListProvider = FutureProvider<List<Customer>>((ref) async {
+  final businessId = ref.watch(activeBusinessIdProvider).value;
+  if (businessId == null) return const [];
+  final filter = ref.watch(customerFilterProvider);
+  return ref
+      .watch(customerRepositoryProvider)
+      .listCustomers(
+        businessId: businessId,
+        searchQuery: filter.searchQuery,
+        isActive: filter.isActive,
+      );
 });
 
-final customersListProvider = FutureProvider.autoDispose
-    .family<List<Customer>, CustomerListQuery>((ref, query) async {
-      final active = await ref.watch(activeBusinessProvider.future);
-      if (active == null) return const [];
-      return ref
-          .watch(customerRepositoryProvider)
-          .listCustomers(
-            businessId: active.business.id,
-            searchQuery: query.searchQuery,
-            statusFilter: query.statusFilter,
-            sortOption: query.sortOption,
-          );
-    });
-
-final customerDetailProvider = FutureProvider.autoDispose
-    .family<Customer?, String>((ref, customerId) async {
-      final active = await ref.watch(activeBusinessProvider.future);
-      if (active == null) return null;
-      return ref
-          .watch(customerRepositoryProvider)
-          .getById(businessId: active.business.id, customerId: customerId);
-    });
-
-final customerLedgerEntriesProvider = FutureProvider.autoDispose
-    .family<List<CustomerLedgerEntry>, String>((ref, customerId) async {
-      final active = await ref.watch(activeBusinessProvider.future);
-      if (active == null) return const [];
-      return ref
-          .watch(customerRepositoryProvider)
-          .listLedgerEntries(
-            businessId: active.business.id,
-            customerId: customerId,
-          );
-    });
+final customerDetailProvider = FutureProvider.family<Customer?, String>((
+  ref,
+  customerId,
+) async {
+  final businessId = ref.watch(activeBusinessIdProvider).value;
+  if (businessId == null) return null;
+  return ref
+      .watch(customerRepositoryProvider)
+      .getCustomerById(businessId: businessId, customerId: customerId);
+});

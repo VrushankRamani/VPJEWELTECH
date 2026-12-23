@@ -1,554 +1,56 @@
-import 'package:sqflite_common/sqlite_api.dart';
-import 'package:uuid/uuid.dart';
+import 'package:sqflite/sqflite.dart';
 
-import '../../../core/database/repositories/sqlite_audit_repository.dart';
-import '../../../core/security/roles.dart';
-import '../../../core/sync/sync_outbox_helper.dart';
-import '../../../core/utils/validators.dart';
-import '../../../shared/models/business_models.dart';
-import '../../../shared/models/precision_values.dart';
-import '../../../shared/repositories/app_settings_repository.dart';
+import '../../../core/database/app_database.dart';
+import '../../../core/database/app_settings_keys.dart';
+import '../../../core/database/local_mutation_recorder.dart';
+import '../../../core/services/app_clock.dart';
+import '../../../core/services/id_generator.dart';
+import '../../../shared/models/business.dart';
+import '../../../shared/models/business_settings.dart';
+import '../../../shared/models/sync_status.dart';
+import '../../../shared/models/user_profile.dart';
+import '../../../shared/models/user_role.dart';
 import '../../../shared/repositories/business_repository.dart';
 
-final class SqliteBusinessRepository implements BusinessRepository {
-  SqliteBusinessRepository(this._db, this._appSettings, {Uuid? uuid})
-    : _uuid = uuid ?? const Uuid();
+/// SQLite implementation of [BusinessRepository].
+///
+/// All business writes execute inside a single transaction along with
+/// `audit_logs` and `sync_outbox` entries.
+class SqliteBusinessRepository implements BusinessRepository {
+  SqliteBusinessRepository({
+    required this._database,
+    required this._idGenerator,
+    required this._clock,
+    required this._mutationRecorder,
+  });
 
-  final Database _db;
-  final AppSettingsRepository _appSettings;
-  final Uuid _uuid;
+  final AppDatabase _database;
+  final IdGenerator _idGenerator;
+  final AppClock _clock;
+  final LocalMutationRecorder _mutationRecorder;
 
-  static final RegExp _deviceCodePattern = RegExp(r'^[A-Z0-9_-]{1,12}$');
+  Database get _db => _database.raw;
 
   @override
   Future<List<Business>> listBusinesses() async {
     final rows = await _db.query(
       'businesses',
-      where: 'is_deleted = 0 AND is_active = 1',
+      where: 'is_active = 1',
       orderBy: 'created_at ASC',
     );
     return rows.map(Business.fromMap).toList();
   }
 
   @override
-  Future<ActiveBusinessSummary?> loadActiveBusiness() async {
-    final activeBusinessId = await _appSettings.getValue(
-      AppSettingsRepository.keyActiveBusinessId,
+  Future<Business?> getBusinessById(String businessId) async {
+    final rows = await _db.query(
+      'businesses',
+      where: 'id = ?',
+      whereArgs: [businessId],
+      limit: 1,
     );
-    if (activeBusinessId == null || activeBusinessId.isEmpty) {
-      final businesses = await listBusinesses();
-      if (businesses.isEmpty) return null;
-      return _loadSummaryForBusiness(businesses.first.id);
-    }
-    return _loadSummaryForBusiness(activeBusinessId);
-  }
-
-  @override
-  Future<ActiveBusinessSummary> createLocalBusinessWithOwner(
-    CreateBusinessInput input,
-  ) async {
-    final businessName = input.businessName.trim();
-    final ownerName = input.ownerName.trim();
-    final deviceCode = input.deviceCode.trim().toUpperCase();
-    final deviceName = input.deviceName.trim();
-    final invoicePrefix = input.invoicePrefix.trim().toUpperCase();
-
-    if (businessName.isEmpty) {
-      throw ArgumentError('Business name is required.');
-    }
-    if (ownerName.isEmpty) {
-      throw ArgumentError('Owner name is required.');
-    }
-    if (!_deviceCodePattern.hasMatch(deviceCode)) {
-      throw ArgumentError(
-        'Device code must be 1–12 characters (A–Z, 0–9, _ or -).',
-      );
-    }
-    if (deviceName.isEmpty) {
-      throw ArgumentError('Device name is required.');
-    }
-    if (invoicePrefix.isEmpty) {
-      throw ArgumentError('Invoice prefix is required.');
-    }
-
-    final deviceUuid = await _appSettings.getOrCreateDeviceId();
-    final existingProfileId = await _appSettings.getValue(
-      AppSettingsRepository.keyActiveProfileId,
-    );
-
-    late final String createdBusinessId;
-
-    await _db.transaction((txn) async {
-      final now = DateTime.now().toUtc().toIso8601String();
-      String profileId;
-
-      if (existingProfileId != null && existingProfileId.isNotEmpty) {
-        final existingRows = await txn.query(
-          'profiles',
-          where: 'id = ?',
-          whereArgs: [existingProfileId],
-          limit: 1,
-        );
-        if (existingRows.isNotEmpty) {
-          profileId = existingProfileId;
-        } else {
-          profileId = await _insertLocalProfile(txn, ownerName, now);
-        }
-      } else {
-        profileId = await _insertLocalProfile(txn, ownerName, now);
-      }
-
-      final businessId = _uuid.v4();
-      createdBusinessId = businessId;
-
-      final businessPayload = <String, Object?>{
-        'id': businessId,
-        'name': businessName,
-        'city': _nullIfBlank(input.city),
-        'state': _nullIfBlank(input.state),
-        'phone': _nullIfBlank(input.phone),
-        'gstin': _nullIfBlank(input.gstin)?.toUpperCase(),
-        'is_active': 1,
-        'created_at': now,
-        'updated_at': now,
-        'created_by': profileId,
-        'updated_by': profileId,
-        'row_version': 1,
-        'sync_status': 'pending',
-        'is_deleted': 0,
-      };
-      await txn.insert('businesses', businessPayload);
-
-      final memberId = _uuid.v4();
-      final memberPayload = <String, Object?>{
-        'id': memberId,
-        'business_id': businessId,
-        'profile_id': profileId,
-        'role': BusinessRole.owner.dbValue,
-        'is_active': 1,
-        'created_at': now,
-        'updated_at': now,
-        'created_by': profileId,
-        'updated_by': profileId,
-        'row_version': 1,
-        'sync_status': 'pending',
-        'is_deleted': 0,
-      };
-      await txn.insert('business_members', memberPayload);
-
-      final settingsId = _uuid.v4();
-      final settingsPayload = <String, Object?>{
-        'id': settingsId,
-        'business_id': businessId,
-        'currency_code': 'INR',
-        'default_weight_unit': 'g',
-        'gst_enabled': input.gstEnabled ? 1 : 0,
-        'default_gst_rate_pct_x10000': 0,
-        'invoice_prefix': invoicePrefix,
-        'default_silver_markup_pct_x10000': input.defaultSilverMarkupPctX10000,
-        'default_fine_deduction_pct_x10000': 0,
-        'default_making_charge_method': 'per_gram',
-        'default_wastage_method': 'none',
-        'rounding_mode': 'half_up',
-        'invoice_total_rounding': 'none',
-        'default_payment_terms_days': 0,
-        'raw_material_tracking_enabled': 1,
-        'wip_tracking_enabled': 0,
-        'customer_specific_pricing_enabled': 0,
-        'allow_negative_stock_override': 0,
-        'stale_rate_threshold_hours': 12,
-        'auto_backup_enabled': 1,
-        'auto_backup_frequency_days': 1,
-        'backup_retention_count': 7,
-        'created_at': now,
-        'updated_at': now,
-        'created_by': profileId,
-        'updated_by': profileId,
-        'row_version': 1,
-        'sync_status': 'pending',
-      };
-      await txn.insert('business_settings', settingsPayload);
-
-      final deviceRowId = _uuid.v4();
-      final devicePayload = <String, Object?>{
-        'id': deviceRowId,
-        'business_id': businessId,
-        'device_uuid': deviceUuid,
-        'device_code': deviceCode,
-        'device_name': deviceName,
-        'platform': input.platform.dbValue,
-        'is_active': 1,
-        'created_at': now,
-        'updated_at': now,
-        'created_by': profileId,
-        'updated_by': profileId,
-        'sync_status': 'pending',
-      };
-      await txn.insert('registered_devices', devicePayload);
-
-      await enqueueOutboxEvent(
-        txn,
-        businessId: businessId,
-        entityType: 'businesses',
-        entityId: businessId,
-        operation: 'insert',
-        payload: businessPayload,
-        uuid: _uuid,
-      );
-      await enqueueOutboxEvent(
-        txn,
-        businessId: businessId,
-        entityType: 'business_members',
-        entityId: memberId,
-        operation: 'insert',
-        payload: memberPayload,
-        uuid: _uuid,
-      );
-      await enqueueOutboxEvent(
-        txn,
-        businessId: businessId,
-        entityType: 'business_settings',
-        entityId: settingsId,
-        operation: 'insert',
-        payload: settingsPayload,
-        uuid: _uuid,
-      );
-      await enqueueOutboxEvent(
-        txn,
-        businessId: businessId,
-        entityType: 'registered_devices',
-        entityId: deviceRowId,
-        operation: 'insert',
-        payload: devicePayload,
-        uuid: _uuid,
-      );
-
-      await insertAuditLog(
-        txn,
-        uuid: _uuid,
-        businessId: businessId,
-        actorProfileId: profileId,
-        deviceId: deviceUuid,
-        action: 'business.created',
-        entityType: 'businesses',
-        entityId: businessId,
-        after: {
-          'name': businessName,
-          'owner': ownerName,
-          'device_code': deviceCode,
-          'gst_enabled': input.gstEnabled,
-        },
-      );
-
-      await txn.insert('app_settings', {
-        'key': AppSettingsRepository.keyActiveBusinessId,
-        'value': businessId,
-        'updated_at': now,
-      }, conflictAlgorithm: ConflictAlgorithm.replace);
-      await txn.insert('app_settings', {
-        'key': AppSettingsRepository.keyActiveProfileId,
-        'value': profileId,
-        'updated_at': now,
-      }, conflictAlgorithm: ConflictAlgorithm.replace);
-    });
-
-    final summary = await _loadSummaryForBusiness(createdBusinessId);
-    if (summary == null) {
-      throw StateError('Created business could not be reloaded.');
-    }
-    return summary;
-  }
-
-  Future<String> _insertLocalProfile(
-    DatabaseExecutor txn,
-    String ownerName,
-    String now,
-  ) async {
-    final profileId = _uuid.v4();
-    await txn.insert('profiles', {
-      'id': profileId,
-      'full_name': ownerName,
-      'is_local_only': 1,
-      'created_at': now,
-      'updated_at': now,
-      'sync_status': 'pending',
-    });
-    return profileId;
-  }
-
-  @override
-  Future<ActiveBusinessSummary> switchActiveBusiness(String businessId) async {
-    final summary = await _loadSummaryForBusiness(businessId);
-    if (summary == null) {
-      throw ArgumentError('Business not found or inactive: $businessId');
-    }
-    await _appSettings.setValue(
-      AppSettingsRepository.keyActiveBusinessId,
-      businessId,
-    );
-    await _appSettings.setValue(
-      AppSettingsRepository.keyActiveProfileId,
-      summary.profile.id,
-    );
-    return summary;
-  }
-
-  @override
-  Future<ActiveBusinessSummary> updateBusinessAndSettings({
-    required String businessId,
-    required String profileId,
-    required UpdateBusinessSettingsInput input,
-    String? deviceId,
-  }) async {
-    final businessName = input.businessName.trim();
-    final ownerName = input.ownerName.trim();
-    final invoicePrefix = input.invoicePrefix.trim().toUpperCase();
-
-    if (businessName.isEmpty) {
-      throw ArgumentError('Business name is required.');
-    }
-    if (ownerName.isEmpty) {
-      throw ArgumentError('Owner name is required.');
-    }
-    if (!RegExp(r'^[A-Z0-9_-]{1,12}$').hasMatch(invoicePrefix)) {
-      throw ArgumentError(
-        'Invoice prefix must be 1–12 characters (A–Z, 0–9, _ or -).',
-      );
-    }
-    final phoneErr = Validators.validatePhone(input.phone, required: false);
-    if (phoneErr != null) {
-      throw ArgumentError(phoneErr);
-    }
-    final emailErr = Validators.validateEmail(input.email);
-    if (emailErr != null) {
-      throw ArgumentError(emailErr);
-    }
-    final gstinErr = Validators.validateGstin(input.gstin);
-    if (gstinErr != null) {
-      throw ArgumentError(gstinErr);
-    }
-    final pinErr = Validators.validatePinCode(input.pinCode);
-    if (pinErr != null) {
-      throw ArgumentError(pinErr);
-    }
-    if (input.defaultSilverMarkupPctX10000 < 0 ||
-        input.defaultSilverMarkupPctX10000 > PercentageX10000.hundredPct) {
-      throw ArgumentError('Silver markup must be between 0% and 100%.');
-    }
-    if (input.defaultFineDeductionPctX10000 < 0 ||
-        input.defaultFineDeductionPctX10000 > PercentageX10000.hundredPct) {
-      throw ArgumentError('Fine silver deduction must be between 0% and 100%.');
-    }
-    if (input.defaultGstRatePctX10000 < 0 ||
-        input.defaultGstRatePctX10000 > PercentageX10000.hundredPct) {
-      throw ArgumentError('Default GST rate must be between 0% and 100%.');
-    }
-    if (input.defaultWastagePctX10000 < 0 ||
-        input.defaultWastagePctX10000 > PercentageX10000.hundredPct) {
-      throw ArgumentError('Default wastage must be between 0% and 100%.');
-    }
-    if (input.defaultPaymentTermsDays < 0) {
-      throw ArgumentError('Default payment terms cannot be negative.');
-    }
-    if (input.defaultMakingChargePaise < 0) {
-      throw ArgumentError('Default making charge cannot be negative.');
-    }
-    if (input.defaultCreditLimitPaise != null &&
-        input.defaultCreditLimitPaise! < 0) {
-      throw ArgumentError('Default credit limit cannot be negative.');
-    }
-    if (input.staleRateThresholdHours <= 0) {
-      throw ArgumentError('Stale rate threshold must be at least 1 hour.');
-    }
-    if (input.defaultWeightUnit != 'g' && input.defaultWeightUnit != 'kg') {
-      throw ArgumentError('Weight unit must be g or kg.');
-    }
-    if (input.invoiceTotalRounding != 'none' &&
-        input.invoiceTotalRounding != 'nearest_rupee') {
-      throw ArgumentError('Invalid invoice rounding mode.');
-    }
-
-    final now = DateTime.now().toUtc().toIso8601String();
-    final normGstin = Validators.normalizeGstin(input.gstin);
-
-    await _db.transaction((txn) async {
-      final bRows = await txn.query(
-        'businesses',
-        where: 'id = ? AND is_deleted = 0',
-        whereArgs: [businessId],
-        limit: 1,
-      );
-      if (bRows.isEmpty) {
-        throw ArgumentError('Business not found.');
-      }
-      final prevBusiness = bRows.first;
-
-      final sRows = await txn.query(
-        'business_settings',
-        where: 'business_id = ?',
-        whereArgs: [businessId],
-        limit: 1,
-      );
-      if (sRows.isEmpty) {
-        throw StateError('Business settings row missing.');
-      }
-      final prevSettings = sRows.first;
-
-      final pRows = await txn.query(
-        'profiles',
-        where: 'id = ?',
-        whereArgs: [profileId],
-        limit: 1,
-      );
-      if (pRows.isEmpty) {
-        throw ArgumentError('Owner profile not found.');
-      }
-      final prevProfile = pRows.first;
-
-      final nextBusinessVersion =
-          (prevBusiness['row_version'] as int? ?? 1) + 1;
-      final businessUpdates = <String, Object?>{
-        'name': businessName,
-        'phone': _nullIfBlank(input.phone),
-        'email': _nullIfBlank(input.email),
-        'address': _nullIfBlank(input.address),
-        'city': _nullIfBlank(input.city),
-        'state': _nullIfBlank(input.state),
-        'pin_code': _nullIfBlank(input.pinCode),
-        'gstin': normGstin,
-        'logo_path': _nullIfBlank(input.logoPath),
-        'updated_at': now,
-        'updated_by': profileId,
-        'row_version': nextBusinessVersion,
-        'sync_status': 'pending',
-      };
-      await txn.update(
-        'businesses',
-        businessUpdates,
-        where: 'id = ?',
-        whereArgs: [businessId],
-      );
-
-      final profileUpdates = <String, Object?>{
-        'full_name': ownerName,
-        'updated_at': now,
-        'sync_status': 'pending',
-      };
-      await txn.update(
-        'profiles',
-        profileUpdates,
-        where: 'id = ?',
-        whereArgs: [profileId],
-      );
-
-      final nextSettingsVersion =
-          (prevSettings['row_version'] as int? ?? 1) + 1;
-      final settingsUpdates = <String, Object?>{
-        'default_weight_unit': input.defaultWeightUnit,
-        'gst_enabled': input.gstEnabled ? 1 : 0,
-        'default_gst_rate_pct_x10000': input.defaultGstRatePctX10000,
-        'invoice_prefix': invoicePrefix,
-        'invoice_footer_terms': _nullIfBlank(input.invoiceFooterTerms),
-        'invoice_number_include_fy': input.invoiceNumberIncludeFy ? 1 : 0,
-        'default_payment_terms_days': input.defaultPaymentTermsDays,
-        'default_credit_limit_paise': input.defaultCreditLimitPaise,
-        'default_silver_markup_pct_x10000': input.defaultSilverMarkupPctX10000,
-        'rounding_mode': input.roundingMode.dbValue,
-        'invoice_total_rounding': input.invoiceTotalRounding,
-        'manual_rate_fallback_enabled': input.manualRateFallbackEnabled ? 1 : 0,
-        'default_fine_deduction_pct_x10000':
-            input.defaultFineDeductionPctX10000,
-        'default_fine_deduction_basis': input.defaultFineDeductionBasis.dbValue,
-        'default_fine_valuation_mode': input.defaultFineValuationMode.dbValue,
-        'default_making_charge_method': input.defaultMakingChargeMethod,
-        'default_making_charge_paise': input.defaultMakingChargePaise,
-        'default_wastage_method': input.defaultWastageMethod,
-        'default_wastage_pct_x10000': input.defaultWastagePctX10000,
-        'stale_rate_threshold_hours': input.staleRateThresholdHours,
-        'customer_specific_pricing_enabled':
-            input.customerSpecificPricingEnabled ? 1 : 0,
-        'updated_at': now,
-        'updated_by': profileId,
-        'row_version': nextSettingsVersion,
-        'sync_status': 'pending',
-      };
-      await txn.update(
-        'business_settings',
-        settingsUpdates,
-        where: 'business_id = ?',
-        whereArgs: [businessId],
-      );
-
-      await enqueueOutboxEvent(
-        txn,
-        businessId: businessId,
-        entityType: 'businesses',
-        entityId: businessId,
-        operation: 'update',
-        payload: {'id': businessId, ...businessUpdates},
-        uuid: _uuid,
-      );
-      await enqueueOutboxEvent(
-        txn,
-        businessId: businessId,
-        entityType: 'profiles',
-        entityId: profileId,
-        operation: 'update',
-        payload: {'id': profileId, ...profileUpdates},
-        uuid: _uuid,
-      );
-      await enqueueOutboxEvent(
-        txn,
-        businessId: businessId,
-        entityType: 'business_settings',
-        entityId: prevSettings['id']! as String,
-        operation: 'update',
-        payload: {
-          'id': prevSettings['id'],
-          'business_id': businessId,
-          ...settingsUpdates,
-        },
-        uuid: _uuid,
-      );
-
-      await insertAuditLog(
-        txn,
-        uuid: _uuid,
-        businessId: businessId,
-        actorProfileId: profileId,
-        deviceId: deviceId,
-        action: 'business.settings_updated',
-        entityType: 'business_settings',
-        entityId: prevSettings['id']! as String,
-        before: {
-          'business_name': prevBusiness['name'],
-          'owner_name': prevProfile['full_name'],
-          'invoice_prefix': prevSettings['invoice_prefix'],
-          'markup_pct_x10000': prevSettings['default_silver_markup_pct_x10000'],
-          'fine_deduction_pct_x10000':
-              prevSettings['default_fine_deduction_pct_x10000'],
-          'fine_deduction_basis': prevSettings['default_fine_deduction_basis'],
-          'rounding_mode': prevSettings['rounding_mode'],
-          'gst_enabled': prevSettings['gst_enabled'],
-        },
-        after: {
-          'business_name': businessName,
-          'owner_name': ownerName,
-          'invoice_prefix': invoicePrefix,
-          'markup_pct_x10000': input.defaultSilverMarkupPctX10000,
-          'fine_deduction_pct_x10000': input.defaultFineDeductionPctX10000,
-          'fine_deduction_basis': input.defaultFineDeductionBasis.dbValue,
-          'rounding_mode': input.roundingMode.dbValue,
-          'gst_enabled': input.gstEnabled ? 1 : 0,
-        },
-      );
-    });
-
-    final updated = await _loadSummaryForBusiness(businessId);
-    if (updated == null) {
-      throw StateError('Updated business settings could not be reloaded.');
-    }
-    return updated;
+    if (rows.isEmpty) return null;
+    return Business.fromMap(rows.first);
   }
 
   @override
@@ -564,91 +66,378 @@ final class SqliteBusinessRepository implements BusinessRepository {
   }
 
   @override
-  Future<RegisteredDevice?> getCurrentDevice(String businessId) async {
-    final deviceUuid = await _appSettings.getValue(
-      AppSettingsRepository.keyDeviceId,
-    );
-    if (deviceUuid != null && deviceUuid.isNotEmpty) {
-      final rows = await _db.query(
-        'registered_devices',
-        where: 'business_id = ? AND device_uuid = ? AND is_active = 1',
-        whereArgs: [businessId, deviceUuid],
-        limit: 1,
-      );
-      if (rows.isNotEmpty) {
-        return RegisteredDevice.fromMap(rows.first);
-      }
-    }
-    final fallback = await _db.query(
-      'registered_devices',
-      where: 'business_id = ? AND is_active = 1',
-      whereArgs: [businessId],
-      orderBy: 'created_at ASC',
-      limit: 1,
-    );
-    if (fallback.isEmpty) return null;
-    return RegisteredDevice.fromMap(fallback.first);
-  }
-
-  @override
-  Future<int> countPendingOutbox(String businessId) async {
-    final rows = await _db.rawQuery(
-      "SELECT COUNT(*) AS cnt FROM sync_outbox WHERE business_id = ? AND status IN ('pending', 'failed', 'conflict')",
-      [businessId],
-    );
-    return (rows.first['cnt'] as int?) ?? 0;
-  }
-
-  Future<ActiveBusinessSummary?> _loadSummaryForBusiness(
-    String businessId,
-  ) async {
-    final bRows = await _db.query(
-      'businesses',
-      where: 'id = ? AND is_deleted = 0 AND is_active = 1',
-      whereArgs: [businessId],
-      limit: 1,
-    );
-    if (bRows.isEmpty) return null;
-    final business = Business.fromMap(bRows.first);
-
-    final settings = await getSettings(businessId);
-    if (settings == null) return null;
-
-    final memberRows = await _db.query(
-      'business_members',
-      where: 'business_id = ? AND is_active = 1 AND is_deleted = 0',
-      whereArgs: [businessId],
-      orderBy: 'created_at ASC',
-      limit: 1,
-    );
-    if (memberRows.isEmpty) return null;
-
-    final member = memberRows.first;
-    final profileId = member['profile_id']! as String;
-    final role = BusinessRole.fromDbValue(member['role']! as String);
-
-    final pRows = await _db.query(
+  Future<UserProfile?> getLocalOwnerProfile() async {
+    final profileId = await getAppSetting(AppSettingsKeys.localOwnerProfileId);
+    if (profileId == null || profileId.isEmpty) return null;
+    final rows = await _db.query(
       'profiles',
       where: 'id = ?',
       whereArgs: [profileId],
       limit: 1,
     );
-    if (pRows.isEmpty) return null;
-    final profile = UserProfile.fromMap(pRows.first);
+    if (rows.isEmpty) return null;
+    return UserProfile.fromMap(rows.first);
+  }
 
-    final device = await getCurrentDevice(businessId);
+  @override
+  Future<Business> createBusiness(CreateBusinessInput input) async {
+    final now = _clock.nowIsoUtc();
+    final businessId = _idGenerator.newId();
+    final memberId = _idGenerator.newId();
+    final normalizedDeviceCode = input.deviceSeriesCode.trim().toUpperCase();
 
-    return ActiveBusinessSummary(
-      business: business,
-      profile: profile,
-      role: role,
-      settings: settings,
-      device: device,
+    return _database.transaction((txn) async {
+      // Reuse existing local owner profile if present; otherwise create it.
+      final existingProfileRows = await txn.query(
+        'app_settings',
+        where: 'key = ?',
+        whereArgs: [AppSettingsKeys.localOwnerProfileId],
+        limit: 1,
+      );
+
+      String ownerProfileId;
+      if (existingProfileRows.isNotEmpty) {
+        ownerProfileId = existingProfileRows.first['value']! as String;
+      } else {
+        ownerProfileId = _idGenerator.newId();
+        final profile = UserProfile(
+          id: ownerProfileId,
+          fullName: input.ownerName.trim(),
+          email: _nullIfEmpty(input.email),
+          phone: _nullIfEmpty(input.phone),
+          isLocalOnly: true,
+          createdAt: now,
+          updatedAt: now,
+        );
+        await txn.insert('profiles', profile.toMap());
+        await txn.insert('app_settings', {
+          'key': AppSettingsKeys.localOwnerProfileId,
+          'value': ownerProfileId,
+          'updated_at': now,
+        }, conflictAlgorithm: ConflictAlgorithm.replace);
+      }
+
+      final business = Business(
+        id: businessId,
+        name: input.businessName.trim(),
+        legalName: _nullIfEmpty(input.legalName),
+        address: _nullIfEmpty(input.address),
+        city: _nullIfEmpty(input.city),
+        state: _nullIfEmpty(input.state),
+        pinCode: _nullIfEmpty(input.pinCode),
+        phone: _nullIfEmpty(input.phone),
+        email: _nullIfEmpty(input.email),
+        gstin: _nullIfEmpty(input.gstin)?.toUpperCase(),
+        createdAt: now,
+        updatedAt: now,
+        createdBy: ownerProfileId,
+        updatedBy: ownerProfileId,
+      );
+      await txn.insert('businesses', business.toMap());
+
+      final membership = {
+        'id': memberId,
+        'business_id': businessId,
+        'profile_id': ownerProfileId,
+        'role': BusinessRole.owner.dbValue,
+        'is_active': 1,
+        'created_at': now,
+        'updated_at': now,
+        'created_by': ownerProfileId,
+        'updated_by': ownerProfileId,
+        'sync_status': SyncStatus.pending.dbValue,
+        'version': 1,
+      };
+      await txn.insert('business_members', membership);
+
+      final settings = BusinessSettings(
+        businessId: businessId,
+        defaultWeightUnit: input.defaultWeightUnit,
+        enableGst: input.enableGst,
+        defaultGstBps: input.defaultGstBps,
+        defaultMarkupBps: input.defaultMarkupBps,
+        roundingPolicy: input.roundingPolicy,
+        invoicePrefix: input.invoicePrefix.trim().toUpperCase().isEmpty
+            ? 'INV'
+            : input.invoicePrefix.trim().toUpperCase(),
+        createdAt: now,
+        updatedAt: now,
+        createdBy: ownerProfileId,
+        updatedBy: ownerProfileId,
+      );
+      await txn.insert('business_settings', settings.toMap());
+
+      // Save device-local settings (not synced).
+      await txn.insert('app_settings', {
+        'key': AppSettingsKeys.activeBusinessId,
+        'value': businessId,
+        'updated_at': now,
+      }, conflictAlgorithm: ConflictAlgorithm.replace);
+      await txn.insert('app_settings', {
+        'key': AppSettingsKeys.deviceSeriesCode,
+        'value': normalizedDeviceCode.isEmpty ? 'D1' : normalizedDeviceCode,
+        'updated_at': now,
+      }, conflictAlgorithm: ConflictAlgorithm.replace);
+
+      await _mutationRecorder.enqueueOutbox(
+        txn,
+        businessId: businessId,
+        entityType: 'businesses',
+        entityId: businessId,
+        operation: 'insert',
+        payload: business.toMap(),
+      );
+      // Note: `business_members` is intentionally NOT enqueued to
+      // `sync_outbox` because local `ownerProfileId` is local-only and cloud
+      // ownership is established strictly via `bootstrap_business` RPC.
+      await _mutationRecorder.enqueueOutbox(
+        txn,
+        businessId: businessId,
+        entityType: 'business_settings',
+        entityId: businessId,
+        operation: 'insert',
+        payload: settings.toMap(),
+      );
+
+      await _mutationRecorder.writeAuditLog(
+        txn,
+        businessId: businessId,
+        actorProfileId: ownerProfileId,
+        action: 'business_created',
+        entityType: 'businesses',
+        entityId: businessId,
+        after: business.toMap(),
+        deviceCode: normalizedDeviceCode.isEmpty ? 'D1' : normalizedDeviceCode,
+      );
+
+      return business;
+    });
+  }
+
+  @override
+  Future<Business> updateBusiness(
+    Business business, {
+    String? actorProfileId,
+  }) async {
+    final now = _clock.nowIsoUtc();
+    return _database.transaction((txn) async {
+      final existingRows = await txn.query(
+        'businesses',
+        where: 'id = ?',
+        whereArgs: [business.id],
+        limit: 1,
+      );
+      if (existingRows.isEmpty) {
+        throw StateError('Business ${business.id} not found.');
+      }
+      final before = existingRows.first;
+      final updated = business.copyWith(
+        updatedAt: now,
+        updatedBy: actorProfileId ?? business.updatedBy,
+        syncStatus: SyncStatus.pending,
+        version: (before['version'] as int? ?? 1) + 1,
+      );
+
+      await txn.update(
+        'businesses',
+        updated.toMap(),
+        where: 'id = ?',
+        whereArgs: [business.id],
+      );
+
+      final deviceCode = await _getAppSettingTxn(
+        txn,
+        AppSettingsKeys.deviceSeriesCode,
+      );
+
+      await _mutationRecorder.enqueueOutbox(
+        txn,
+        businessId: business.id,
+        entityType: 'businesses',
+        entityId: business.id,
+        operation: 'update',
+        payload: updated.toMap(),
+      );
+
+      await _mutationRecorder.writeAuditLog(
+        txn,
+        businessId: business.id,
+        actorProfileId: actorProfileId,
+        action: 'business_updated',
+        entityType: 'businesses',
+        entityId: business.id,
+        before: before,
+        after: updated.toMap(),
+        deviceCode: deviceCode,
+      );
+
+      return updated;
+    });
+  }
+
+  @override
+  Future<BusinessSettings> updateSettings(
+    BusinessSettings settings, {
+    String? actorProfileId,
+  }) async {
+    final now = _clock.nowIsoUtc();
+    return _database.transaction((txn) async {
+      final existingRows = await txn.query(
+        'business_settings',
+        where: 'business_id = ?',
+        whereArgs: [settings.businessId],
+        limit: 1,
+      );
+      if (existingRows.isEmpty) {
+        throw StateError(
+          'Business settings for ${settings.businessId} not found.',
+        );
+      }
+      final before = existingRows.first;
+      final updated = settings.copyWith(
+        updatedAt: now,
+        updatedBy: actorProfileId ?? settings.updatedBy,
+        syncStatus: SyncStatus.pending,
+        version: (before['version'] as int? ?? 1) + 1,
+      );
+
+      await txn.update(
+        'business_settings',
+        updated.toMap(),
+        where: 'business_id = ?',
+        whereArgs: [settings.businessId],
+      );
+
+      final deviceCode = await _getAppSettingTxn(
+        txn,
+        AppSettingsKeys.deviceSeriesCode,
+      );
+
+      await _mutationRecorder.enqueueOutbox(
+        txn,
+        businessId: settings.businessId,
+        entityType: 'business_settings',
+        entityId: settings.businessId,
+        operation: 'update',
+        payload: updated.toMap(),
+      );
+
+      await _mutationRecorder.writeAuditLog(
+        txn,
+        businessId: settings.businessId,
+        actorProfileId: actorProfileId,
+        action: 'business_settings_updated',
+        entityType: 'business_settings',
+        entityId: settings.businessId,
+        before: before,
+        after: updated.toMap(),
+        deviceCode: deviceCode,
+      );
+
+      return updated;
+    });
+  }
+
+  @override
+  Future<String?> getAppSetting(String key) async {
+    final rows = await _db.query(
+      'app_settings',
+      columns: ['value'],
+      where: 'key = ?',
+      whereArgs: [key],
+      limit: 1,
+    );
+    if (rows.isEmpty) return null;
+    return rows.first['value'] as String?;
+  }
+
+  @override
+  Future<void> setAppSetting(String key, String value) async {
+    await _db.insert('app_settings', {
+      'key': key,
+      'value': value,
+      'updated_at': _clock.nowIsoUtc(),
+    }, conflictAlgorithm: ConflictAlgorithm.replace);
+  }
+
+  @override
+  Future<String?> getActiveBusinessId() =>
+      getAppSetting(AppSettingsKeys.activeBusinessId);
+
+  @override
+  Future<void> setActiveBusinessId(String businessId) async {
+    final existing = await getBusinessById(businessId);
+    if (existing == null || !existing.isActive) {
+      throw StateError('Cannot switch to inactive or missing business.');
+    }
+    await setAppSetting(AppSettingsKeys.activeBusinessId, businessId);
+  }
+
+  @override
+  Future<String> getDeviceSeriesCode() async {
+    return (await getAppSetting(AppSettingsKeys.deviceSeriesCode)) ?? 'D1';
+  }
+
+  @override
+  Future<void> setDeviceSeriesCode(String code) async {
+    final normalized = code.trim().toUpperCase();
+    if (normalized.isEmpty) {
+      throw ArgumentError('Device series code cannot be empty.');
+    }
+    await setAppSetting(AppSettingsKeys.deviceSeriesCode, normalized);
+  }
+
+  @override
+  Future<SyncHealthSummary> getSyncHealth({String? businessId}) async {
+    final whereClause = businessId == null ? '' : 'AND business_id = ?';
+    final args = businessId == null ? <Object?>[] : <Object?>[businessId];
+
+    final pendingRes = await _db.rawQuery(
+      "SELECT COUNT(*) AS cnt FROM sync_outbox WHERE status = 'pending' $whereClause",
+      args,
+    );
+    final failedRes = await _db.rawQuery(
+      "SELECT COUNT(*) AS cnt FROM sync_outbox WHERE status = 'failed' $whereClause",
+      args,
+    );
+    final conflictRes = await _db.rawQuery(
+      "SELECT COUNT(*) AS cnt FROM sync_conflicts WHERE status = 'open' $whereClause",
+      args,
+    );
+    final lastSync = await getAppSetting(AppSettingsKeys.lastSuccessfulSyncAt);
+
+    return SyncHealthSummary(
+      pendingCount: Sqflite.firstIntValue(pendingRes) ?? 0,
+      failedCount: Sqflite.firstIntValue(failedRes) ?? 0,
+      conflictCount: Sqflite.firstIntValue(conflictRes) ?? 0,
+      lastSuccessfulSyncAt: lastSync,
     );
   }
 
-  String? _nullIfBlank(String? value) {
-    final trimmed = value?.trim();
-    return (trimmed == null || trimmed.isEmpty) ? null : trimmed;
+  @override
+  Future<int> getAuditLogCount(String businessId) async {
+    final res = await _db.rawQuery(
+      'SELECT COUNT(*) AS cnt FROM audit_logs WHERE business_id = ?',
+      [businessId],
+    );
+    return Sqflite.firstIntValue(res) ?? 0;
+  }
+
+  Future<String?> _getAppSettingTxn(Transaction txn, String key) async {
+    final rows = await txn.query(
+      'app_settings',
+      columns: ['value'],
+      where: 'key = ?',
+      whereArgs: [key],
+      limit: 1,
+    );
+    if (rows.isEmpty) return null;
+    return rows.first['value'] as String?;
+  }
+
+  String? _nullIfEmpty(String? raw) {
+    final trimmed = raw?.trim();
+    if (trimmed == null || trimmed.isEmpty) return null;
+    return trimmed;
   }
 }

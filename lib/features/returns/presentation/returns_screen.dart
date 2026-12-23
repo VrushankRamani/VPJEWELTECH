@@ -1,571 +1,142 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
-import '../../../app/theme/app_theme.dart';
-import '../../../core/providers/core_providers.dart';
-import '../../../core/widgets/status_widgets.dart';
-import '../../../shared/models/precision_values.dart';
-import '../../../shared/repositories/app_settings_repository.dart';
+import '../../../core/utils/formatters.dart';
+import '../../../core/utils/precision.dart';
+import '../../../core/utils/validators.dart';
+import '../../../shared/models/invoice.dart';
+import '../../../shared/models/returns.dart';
 import '../../billing/application/billing_providers.dart';
-import '../../billing/domain/billing_models.dart';
+import '../../business_setup/application/business_providers.dart';
 import '../../inventory/application/inventory_providers.dart';
-import '../application/return_providers.dart';
-import '../domain/return_models.dart';
+import '../../ledger/application/ledger_providers.dart';
+import '../../orders/application/order_providers.dart';
+import '../application/returns_providers.dart';
+import '../data/sqlite_returns_repository.dart';
 
-class ReturnsScreen extends ConsumerStatefulWidget {
+class ReturnsScreen extends ConsumerWidget {
   const ReturnsScreen({super.key});
 
   @override
-  ConsumerState<ReturnsScreen> createState() => _ReturnsScreenState();
-}
-
-class _ReturnsScreenState extends ConsumerState<ReturnsScreen> {
-  ReturnStatus? _statusFilter;
-
-  Future<void> _openCreateReturnDialog(BuildContext context) async {
-    final active = await ref.read(activeBusinessProvider.future);
-    if (active == null) return;
-    final allInvoices = await ref
-        .read(billingRepositoryProvider)
-        .listInvoices(businessId: active.business.id);
-    final eligible = allInvoices
-        .where((i) => i.status.isFinal && i.status != InvoiceStatus.cancelled)
-        .toList();
-    if (!context.mounted) return;
-    if (eligible.isEmpty) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text('No finalized invoices available for sales return.'),
-        ),
-      );
-      return;
-    }
-
-    var selectedInvoiceId = eligible.first.id;
-    var lines = <ReturnableInvoiceLine>[];
-    final qtyCtrls = <String, TextEditingController>{};
-    final wtCtrls = <String, TextEditingController>{};
-    final selected = <String, bool>{};
-    final reasonCtrl = TextEditingController();
-    final notesCtrl = TextEditingController();
-    String? error;
-    var initialized = false;
-
-    Future<void> loadLines(
-      String invId,
-      void Function(void Function()) setDialogState,
-    ) async {
-      final fetched = await ref
-          .read(returnRepositoryProvider)
-          .getReturnableLines(businessId: active.business.id, invoiceId: invId);
-      for (final c in qtyCtrls.values) {
-        c.dispose();
-      }
-      for (final c in wtCtrls.values) {
-        c.dispose();
-      }
-      qtyCtrls.clear();
-      wtCtrls.clear();
-      selected.clear();
-      for (final l in fetched.where((x) => x.canReturn)) {
-        selected[l.invoiceItemId] = true;
-        qtyCtrls[l.invoiceItemId] = TextEditingController(
-          text: '${l.remainingQty}',
-        );
-        wtCtrls[l.invoiceItemId] = TextEditingController(
-          text: WeightMg(
-            l.remainingWeightMg,
-          ).formatGrams(trimTrailingZeros: true).replaceAll(' g', ''),
-        );
-      }
-      setDialogState(() => lines = fetched.where((x) => x.canReturn).toList());
-    }
-
-    await showDialog<void>(
-      context: context,
-      builder: (dialogContext) => StatefulBuilder(
-        builder: (context, setDialogState) {
-          if (!initialized) {
-            initialized = true;
-            Future.microtask(
-              () => loadLines(selectedInvoiceId, setDialogState),
-            );
-          }
-          return AlertDialog(
-            title: const Text('Create Sales Return'),
-            content: SizedBox(
-              width: 480,
-              child: SingleChildScrollView(
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    const Text(
-                      'Note: Creating a return does NOT add stock or issue a credit note automatically. '
-                      'Stock updates only after Inspection confirmation.',
-                      style: TextStyle(
-                        fontSize: 12,
-                        color: AppTheme.textSecondary,
-                      ),
-                    ),
-                    const SizedBox(height: 10),
-                    if (error != null) ...[
-                      Text(
-                        error!,
-                        style: const TextStyle(color: AppTheme.dangerColor),
-                      ),
-                      const SizedBox(height: 8),
-                    ],
-                    DropdownButtonFormField<String>(
-                      isExpanded: true,
-                      initialValue: selectedInvoiceId,
-                      decoration: const InputDecoration(
-                        labelText: 'Finalized Invoice *',
-                      ),
-                      items: [
-                        for (final inv in eligible)
-                          DropdownMenuItem(
-                            value: inv.id,
-                            child: Text(
-                              '${inv.invoiceNumber} • ${inv.customerNameSnapshot}',
-                              overflow: TextOverflow.ellipsis,
-                            ),
-                          ),
-                      ],
-                      onChanged: (v) {
-                        if (v != null) {
-                          setDialogState(() => selectedInvoiceId = v);
-                          loadLines(v, setDialogState);
-                        }
-                      },
-                    ),
-                    const SizedBox(height: 10),
-                    TextField(
-                      controller: reasonCtrl,
-                      decoration: const InputDecoration(
-                        labelText: 'Customer Reason *',
-                      ),
-                    ),
-                    const SizedBox(height: 10),
-                    TextField(
-                      controller: notesCtrl,
-                      maxLines: 2,
-                      decoration: const InputDecoration(
-                        labelText: 'Internal Notes',
-                      ),
-                    ),
-                    const SizedBox(height: 12),
-                    if (lines.isEmpty)
-                      const Text(
-                        'No remaining returnable items on this invoice.',
-                        style: TextStyle(color: AppTheme.textSecondary),
-                      )
-                    else
-                      for (final l in lines)
-                        Padding(
-                          padding: const EdgeInsets.only(bottom: 8),
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              CheckboxListTile(
-                                contentPadding: EdgeInsets.zero,
-                                dense: true,
-                                value: selected[l.invoiceItemId] ?? false,
-                                onChanged: (v) => setDialogState(
-                                  () => selected[l.invoiceItemId] = v ?? false,
-                                ),
-                                title: Text(
-                                  '${l.productName} (${l.sku})',
-                                  style: const TextStyle(
-                                    fontWeight: FontWeight.w600,
-                                  ),
-                                ),
-                                subtitle: Text(
-                                  'Returnable: ${l.remainingQty} pcs • '
-                                  '${WeightMg(l.remainingWeightMg).formatGrams(trimTrailingZeros: true)}',
-                                ),
-                              ),
-                              if (selected[l.invoiceItemId] ?? false)
-                                Row(
-                                  children: [
-                                    Expanded(
-                                      child: TextField(
-                                        controller: qtyCtrls[l.invoiceItemId],
-                                        keyboardType: TextInputType.number,
-                                        decoration: const InputDecoration(
-                                          labelText: 'Return Qty',
-                                          isDense: true,
-                                        ),
-                                      ),
-                                    ),
-                                    const SizedBox(width: 10),
-                                    Expanded(
-                                      child: TextField(
-                                        controller: wtCtrls[l.invoiceItemId],
-                                        keyboardType:
-                                            const TextInputType.numberWithOptions(
-                                              decimal: true,
-                                            ),
-                                        decoration: const InputDecoration(
-                                          labelText: 'Return Wt (g)',
-                                          isDense: true,
-                                        ),
-                                      ),
-                                    ),
-                                  ],
-                                ),
-                            ],
-                          ),
-                        ),
-                  ],
-                ),
-              ),
-            ),
-            actions: [
-              TextButton(
-                onPressed: () => Navigator.of(dialogContext).pop(),
-                child: const Text('Cancel'),
-              ),
-              FilledButton(
-                onPressed: () async {
-                  try {
-                    final inputLines = <CreateReturnLineInput>[];
-                    for (final l in lines) {
-                      if (!(selected[l.invoiceItemId] ?? false)) continue;
-                      final qty =
-                          int.tryParse(
-                            qtyCtrls[l.invoiceItemId]!.text.trim(),
-                          ) ??
-                          0;
-                      final wtRaw = wtCtrls[l.invoiceItemId]!.text.trim();
-                      final wtMg = wtRaw.isEmpty
-                          ? 0
-                          : WeightMg.parseGrams(wtRaw).milligrams;
-                      inputLines.add(
-                        CreateReturnLineInput(
-                          invoiceItemId: l.invoiceItemId,
-                          returnedQty: qty,
-                          returnedGrossWeightMg: wtMg,
-                          touchX100: l.touchX100,
-                        ),
-                      );
-                    }
-                    final deviceId = await ref
-                        .read(appSettingsRepositoryProvider)
-                        .getValue(AppSettingsRepository.keyDeviceId);
-                    await ref
-                        .read(returnRepositoryProvider)
-                        .createReturn(
-                          businessId: active.business.id,
-                          deviceCode: active.device?.deviceCode ?? 'W1',
-                          includeFiscalYear:
-                              active.settings.invoiceNumberIncludeFy,
-                          input: CreateReturnInput(
-                            invoiceId: selectedInvoiceId,
-                            returnDate: DateTime.now().toUtc(),
-                            customerReason: reasonCtrl.text,
-                            internalNotes: notesCtrl.text,
-                            lines: inputLines,
-                          ),
-                          actorProfileId: active.profile.id,
-                          deviceId: deviceId,
-                        );
-                    ref.invalidate(salesReturnsListProvider);
-                    ref.invalidate(invoiceReturnsProvider);
-                    ref.invalidate(pendingOutboxCountProvider);
-                    ref.invalidate(businessAuditLogsProvider);
-                    if (dialogContext.mounted) {
-                      Navigator.of(dialogContext).pop();
-                    }
-                  } catch (e) {
-                    setDialogState(() => error = '$e');
-                  }
-                },
-                child: const Text('Save Return'),
-              ),
-            ],
-          );
-        },
-      ),
-    );
-    reasonCtrl.dispose();
-    notesCtrl.dispose();
-    for (final c in qtyCtrls.values) {
-      c.dispose();
-    }
-    for (final c in wtCtrls.values) {
-      c.dispose();
-    }
-  }
-
-  Future<void> _openInspectDialog(
-    BuildContext context,
-    SalesReturnRecord ret,
-    SalesReturnItemRecord item,
-  ) async {
-    var outcome = ReturnOutcome.restock;
-    final qtyCtrl = TextEditingController(text: '${item.returnedQty}');
-    final wtCtrl = TextEditingController(
-      text: item.returnedWeight
-          .formatGrams(trimTrailingZeros: true)
-          .replaceAll(' g', ''),
-    );
-    final touchCtrl = TextEditingController(
-      text: item.touchX100 == null
-          ? '925'
-          : TouchX100(item.touchX100!).format(),
-    );
-    final reasonCtrl = TextEditingController();
-    String? error;
-
-    await showDialog<void>(
-      context: context,
-      builder: (dialogContext) => StatefulBuilder(
-        builder: (context, setDialogState) => AlertDialog(
-          title: Text('Inspect ${item.productName}'),
-          content: SizedBox(
-            width: 440,
-            child: SingleChildScrollView(
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  if (error != null) ...[
-                    Text(
-                      error!,
-                      style: const TextStyle(color: AppTheme.dangerColor),
-                    ),
-                    const SizedBox(height: 8),
-                  ],
-                  DropdownButtonFormField<ReturnOutcome>(
-                    isExpanded: true,
-                    initialValue: outcome,
-                    decoration: const InputDecoration(labelText: 'Decision *'),
-                    items: [
-                      for (final o in ReturnOutcome.values)
-                        if (o != ReturnOutcome.pending)
-                          DropdownMenuItem(value: o, child: Text(o.label)),
-                    ],
-                    onChanged: (v) {
-                      if (v != null) setDialogState(() => outcome = v);
-                    },
-                  ),
-                  const SizedBox(height: 10),
-                  TextField(
-                    controller: qtyCtrl,
-                    keyboardType: TextInputType.number,
-                    decoration: const InputDecoration(
-                      labelText: 'Inspected Qty',
-                    ),
-                  ),
-                  const SizedBox(height: 10),
-                  TextField(
-                    controller: wtCtrl,
-                    keyboardType: const TextInputType.numberWithOptions(
-                      decimal: true,
-                    ),
-                    decoration: const InputDecoration(
-                      labelText: 'Inspected Weight (g)',
-                    ),
-                  ),
-                  const SizedBox(height: 10),
-                  TextField(
-                    controller: touchCtrl,
-                    keyboardType: const TextInputType.numberWithOptions(
-                      decimal: true,
-                    ),
-                    decoration: const InputDecoration(
-                      labelText: 'Inspected Touch (per 1000)',
-                    ),
-                  ),
-                  const SizedBox(height: 10),
-                  TextField(
-                    controller: reasonCtrl,
-                    maxLines: 2,
-                    decoration: const InputDecoration(
-                      labelText: 'Decision Reason *',
-                    ),
-                  ),
-                ],
-              ),
-            ),
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.of(dialogContext).pop(),
-              child: const Text('Cancel'),
-            ),
-            FilledButton(
-              onPressed: () async {
-                try {
-                  final active = await ref.read(activeBusinessProvider.future);
-                  if (active == null) return;
-                  final deviceId = await ref
-                      .read(appSettingsRepositoryProvider)
-                      .getValue(AppSettingsRepository.keyDeviceId);
-                  await ref
-                      .read(returnRepositoryProvider)
-                      .inspectItem(
-                        businessId: active.business.id,
-                        returnId: ret.id,
-                        input: InspectReturnItemInput(
-                          returnItemId: item.id,
-                          outcome: outcome,
-                          inspectedQty: int.tryParse(qtyCtrl.text.trim()) ?? 0,
-                          inspectedGrossWeightMg: WeightMg.parseGrams(
-                            wtCtrl.text,
-                          ).milligrams,
-                          inspectedTouchX100: touchCtrl.text.trim().isEmpty
-                              ? null
-                              : TouchX100.parse(touchCtrl.text).value,
-                          decisionReason: reasonCtrl.text,
-                        ),
-                        actorProfileId: active.profile.id,
-                        deviceId: deviceId,
-                      );
-                  ref.invalidate(salesReturnsListProvider);
-                  ref.invalidate(invoiceReturnsProvider);
-                  ref.invalidate(inventoryBalancesProvider);
-                  ref.invalidate(businessAuditLogsProvider);
-                  if (dialogContext.mounted) {
-                    Navigator.of(dialogContext).pop();
-                  }
-                } catch (e) {
-                  setDialogState(() => error = '$e');
-                }
-              },
-              child: const Text('Confirm Decision'),
-            ),
-          ],
-        ),
-      ),
-    );
-    qtyCtrl.dispose();
-    wtCtrl.dispose();
-    touchCtrl.dispose();
-    reasonCtrl.dispose();
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final returnsAsync = ref.watch(salesReturnsListProvider(_statusFilter));
+  Widget build(BuildContext context, WidgetRef ref) {
+    final returnsAsync = ref.watch(returnsListProvider);
 
     return Padding(
-      padding: const EdgeInsets.all(16),
+      padding: const EdgeInsets.all(20),
       child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
+        crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Wrap(
-            spacing: 10,
-            runSpacing: 8,
-            crossAxisAlignment: WrapCrossAlignment.center,
+          Row(
             children: [
-              SizedBox(
-                width: 200,
-                child: DropdownButtonFormField<ReturnStatus?>(
-                  isExpanded: true,
-                  initialValue: _statusFilter,
-                  decoration: const InputDecoration(labelText: 'Status'),
-                  items: [
-                    const DropdownMenuItem(
-                      value: null,
-                      child: Text('All Returns'),
+              const Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      'Returns & Replacements',
+                      style: TextStyle(
+                        fontSize: 18,
+                        fontWeight: FontWeight.w600,
+                      ),
                     ),
-                    for (final s in ReturnStatus.values)
-                      DropdownMenuItem(value: s, child: Text(s.label)),
+                    Text(
+                      'Returns never auto-refund or restock. Saleable stock updates only after inspection acceptance.',
+                      style: TextStyle(fontSize: 12),
+                    ),
                   ],
-                  onChanged: (v) => setState(() => _statusFilter = v),
                 ),
               ),
               FilledButton.icon(
-                onPressed: () => _openCreateReturnDialog(context),
+                onPressed: () async {
+                  final businessId = ref.read(activeBusinessIdProvider).value;
+                  if (businessId == null) return;
+                  final invoices = await ref
+                      .read(invoiceRepositoryProvider)
+                      .listInvoices(
+                        businessId: businessId,
+                        status: InvoiceStatus.issued,
+                      );
+                  if (!context.mounted) return;
+                  if (invoices.isEmpty) {
+                    ScaffoldMessenger.of(context).showSnackBar(
+                      const SnackBar(
+                        content: Text('No issued invoices to return against.'),
+                      ),
+                    );
+                    return;
+                  }
+                  await showDialog<void>(
+                    context: context,
+                    barrierDismissible: false,
+                    builder: (_) => _CreateReturnDialog(
+                      businessId: businessId,
+                      invoices: invoices,
+                    ),
+                  );
+                },
                 icon: const Icon(Icons.add, size: 18),
                 label: const Text('New Return'),
               ),
             ],
           ),
-          const SizedBox(height: 12),
+          const SizedBox(height: 14),
           Expanded(
             child: returnsAsync.when(
               loading: () => const Center(child: CircularProgressIndicator()),
-              error: (e, _) =>
-                  ErrorStateView(message: 'Failed to load returns: $e'),
+              error: (e, _) => Center(child: Text('Error loading returns: $e')),
               data: (returns) {
                 if (returns.isEmpty) {
-                  return Center(
-                    child: Card(
-                      child: Padding(
-                        padding: const EdgeInsets.all(28),
-                        child: Column(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            const Icon(
-                              Icons.assignment_return_outlined,
-                              size: 44,
-                              color: AppTheme.champagneGold,
-                            ),
-                            const SizedBox(height: 10),
-                            const Text(
-                              'No sales returns recorded',
-                              style: TextStyle(
-                                fontSize: 16,
-                                fontWeight: FontWeight.w600,
-                              ),
-                            ),
-                            const SizedBox(height: 6),
-                            const Text(
-                              'Returns require inspection before stock changes. Financial credit notes remain separate.',
-                              textAlign: TextAlign.center,
-                              style: TextStyle(color: AppTheme.textSecondary),
-                            ),
-                          ],
-                        ),
-                      ),
-                    ),
-                  );
+                  return const Center(child: Text('No returns recorded yet.'));
                 }
-
                 return ListView.separated(
                   itemCount: returns.length,
-                  separatorBuilder: (_, _) => const SizedBox(height: 8),
-                  itemBuilder: (context, i) {
-                    final r = returns[i];
+                  separatorBuilder: (_, _) => const SizedBox(height: 10),
+                  itemBuilder: (context, idx) {
+                    final r = returns[idx];
                     return Card(
-                      child: ExpansionTile(
-                        title: Text(
-                          '${r.returnNumber} • ${r.customerName}',
-                          style: const TextStyle(fontWeight: FontWeight.w600),
-                        ),
-                        subtitle: Text(
-                          'Invoice: ${r.invoiceNumber} • ${r.status.label} • ${r.customerReason}',
-                        ),
-                        children: [
-                          for (final item in r.items)
-                            ListTile(
-                              dense: true,
-                              title: Text('${item.productName} (${item.sku})'),
-                              subtitle: Text(
-                                'Qty: ${item.returnedQty} • Wt: ${item.returnedWeight.formatGrams(trimTrailingZeros: true)} • '
-                                'Outcome: ${item.outcome.label}',
-                              ),
-                              trailing: item.outcome == ReturnOutcome.pending
-                                  ? OutlinedButton(
-                                      onPressed: () =>
-                                          _openInspectDialog(context, r, item),
-                                      child: const Text('Inspect'),
-                                    )
-                                  : Icon(
-                                      item.stockMovementId != null
-                                          ? Icons.inventory_2_outlined
-                                          : Icons.check_circle_outline,
-                                      size: 18,
-                                      color:
-                                          item.outcome == ReturnOutcome.reject
-                                          ? AppTheme.dangerColor
-                                          : AppTheme.successColor,
+                      child: Padding(
+                        padding: const EdgeInsets.all(14),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Row(
+                              children: [
+                                Expanded(
+                                  child: Text(
+                                    '${r.returnNumber} • ${r.customerName ?? 'Customer'} • Invoice: ${r.invoiceNumber ?? ''}',
+                                    style: const TextStyle(
+                                      fontWeight: FontWeight.w700,
                                     ),
+                                  ),
+                                ),
+                                Chip(label: Text(r.inspectionStatus.label)),
+                              ],
                             ),
-                        ],
+                            for (final item in r.items)
+                              ListTile(
+                                contentPadding: EdgeInsets.zero,
+                                title: Text(item.productName ?? 'Product'),
+                                subtitle: Text(
+                                  'Returned: ${item.returnedQuantity} pcs / ${AppFormatters.weightGrams(Weight.fromMilligrams(item.returnedWeightMg))}'
+                                  '${item.outcome == null ? ' • Pending inspection' : ' • Outcome: ${item.outcome!.label}'}',
+                                ),
+                                trailing: item.outcome == null
+                                    ? OutlinedButton(
+                                        onPressed: () => showDialog<void>(
+                                          context: context,
+                                          barrierDismissible: false,
+                                          builder: (_) => _InspectItemDialog(
+                                            businessId: r.businessId,
+                                            returnId: r.id,
+                                            item: item,
+                                          ),
+                                        ),
+                                        child: const Text('Inspect / Resolve'),
+                                      )
+                                    : null,
+                              ),
+                          ],
+                        ),
                       ),
                     );
                   },
@@ -575,6 +146,424 @@ class _ReturnsScreenState extends ConsumerState<ReturnsScreen> {
           ),
         ],
       ),
+    );
+  }
+}
+
+class _CreateReturnDialog extends ConsumerStatefulWidget {
+  const _CreateReturnDialog({required this.businessId, required this.invoices});
+
+  final String businessId;
+  final List<Invoice> invoices;
+
+  @override
+  ConsumerState<_CreateReturnDialog> createState() =>
+      _CreateReturnDialogState();
+}
+
+class _CreateReturnDialogState extends ConsumerState<_CreateReturnDialog> {
+  final _formKey = GlobalKey<FormState>();
+  late String _invoiceId;
+  String? _invoiceItemId;
+  var _reason = ReturnReason.defect;
+  final _qtyCtrl = TextEditingController(text: '1');
+  final _wtCtrl = TextEditingController();
+  final _notesCtrl = TextEditingController();
+  final _overrideCtrl = TextEditingController();
+  String? _error;
+
+  @override
+  void initState() {
+    super.initState();
+    _invoiceId = widget.invoices.first.id;
+    if (widget.invoices.first.items.isNotEmpty) {
+      _invoiceItemId = widget.invoices.first.items.first.id;
+    }
+  }
+
+  @override
+  void dispose() {
+    _qtyCtrl.dispose();
+    _wtCtrl.dispose();
+    _notesCtrl.dispose();
+    _overrideCtrl.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final selectedInv = widget.invoices.firstWhere((i) => i.id == _invoiceId);
+    return AlertDialog(
+      title: const Text('Create Return Against Invoice'),
+      content: SizedBox(
+        width: 520,
+        child: SingleChildScrollView(
+          child: Form(
+            key: _formKey,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                DropdownButtonFormField<String>(
+                  initialValue: _invoiceId,
+                  isExpanded: true,
+                  decoration: const InputDecoration(labelText: 'Invoice *'),
+                  items: [
+                    for (final inv in widget.invoices)
+                      DropdownMenuItem(
+                        value: inv.id,
+                        child: Text(
+                          '${inv.invoiceNumber} — ${inv.customerDisplayName}',
+                        ),
+                      ),
+                  ],
+                  onChanged: (v) {
+                    if (v != null) {
+                      final inv = widget.invoices.firstWhere((i) => i.id == v);
+                      setState(() {
+                        _invoiceId = v;
+                        _invoiceItemId = inv.items.isEmpty
+                            ? null
+                            : inv.items.first.id;
+                      });
+                    }
+                  },
+                ),
+                const SizedBox(height: 12),
+                if (selectedInv.items.isNotEmpty)
+                  DropdownButtonFormField<String?>(
+                    initialValue: _invoiceItemId,
+                    isExpanded: true,
+                    decoration: const InputDecoration(labelText: 'Line Item *'),
+                    items: [
+                      for (final ii in selectedInv.items)
+                        DropdownMenuItem(
+                          value: ii.id,
+                          child: Text(
+                            '${ii.productNameSnapshot} (Invoiced: ${ii.quantity} pcs)',
+                          ),
+                        ),
+                    ],
+                    onChanged: (v) => setState(() => _invoiceItemId = v),
+                  ),
+                const SizedBox(height: 12),
+                DropdownButtonFormField<ReturnReason>(
+                  initialValue: _reason,
+                  isExpanded: true,
+                  decoration: const InputDecoration(labelText: 'Reason'),
+                  items: [
+                    for (final r in ReturnReason.values)
+                      DropdownMenuItem(value: r, child: Text(r.label)),
+                  ],
+                  onChanged: (v) {
+                    if (v != null) setState(() => _reason = v);
+                  },
+                ),
+                const SizedBox(height: 12),
+                Wrap(
+                  spacing: 12,
+                  runSpacing: 12,
+                  children: [
+                    SizedBox(
+                      width: 180,
+                      child: TextFormField(
+                        controller: _qtyCtrl,
+                        decoration: const InputDecoration(
+                          labelText: 'Returned Qty',
+                        ),
+                        keyboardType: TextInputType.number,
+                        validator: (v) =>
+                            AppValidators.nonNegativeInt(v, fieldName: 'Qty'),
+                      ),
+                    ),
+                    SizedBox(
+                      width: 220,
+                      child: TextFormField(
+                        controller: _wtCtrl,
+                        decoration: const InputDecoration(
+                          labelText: 'Returned Wt (g) *',
+                        ),
+                        validator: (v) =>
+                            AppValidators.requiredText(v, fieldName: 'Weight'),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 12),
+                TextFormField(
+                  controller: _notesCtrl,
+                  decoration: const InputDecoration(labelText: 'Reason Notes'),
+                ),
+                const SizedBox(height: 12),
+                TextFormField(
+                  controller: _overrideCtrl,
+                  decoration: const InputDecoration(
+                    labelText:
+                        'Override Reason (only if exceeding invoiced qty)',
+                  ),
+                ),
+                if (_error != null) ...[
+                  const SizedBox(height: 8),
+                  Text(
+                    _error!,
+                    style: TextStyle(
+                      color: Theme.of(context).colorScheme.error,
+                    ),
+                  ),
+                ],
+              ],
+            ),
+          ),
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(),
+          child: const Text('Cancel'),
+        ),
+        FilledButton(
+          onPressed: () async {
+            if (!_formKey.currentState!.validate() || _invoiceItemId == null) {
+              return;
+            }
+            try {
+              final owner = await ref
+                  .read(businessRepositoryProvider)
+                  .getLocalOwnerProfile();
+              final today = DateTime.now().toUtc().toIso8601String().substring(
+                0,
+                10,
+              );
+              await ref
+                  .read(returnsRepositoryProvider)
+                  .createReturn(
+                    CreateReturnInput(
+                      businessId: widget.businessId,
+                      invoiceId: _invoiceId,
+                      returnDate: today,
+                      reasonCategory: _reason,
+                      reasonNotes: _notesCtrl.text,
+                      items: [
+                        CreateReturnItemInput(
+                          invoiceItemId: _invoiceItemId!,
+                          returnedQuantity:
+                              int.tryParse(_qtyCtrl.text.trim()) ?? 0,
+                          returnedWeightMg: Weight.fromGramsString(
+                            _wtCtrl.text,
+                          ).milligrams,
+                          overrideReason: _overrideCtrl.text,
+                        ),
+                      ],
+                    ),
+                    actorProfileId: owner?.id,
+                  );
+              ref.invalidate(returnsListProvider);
+              ref.invalidate(syncHealthProvider);
+              if (!context.mounted) return;
+              Navigator.of(context).pop();
+            } catch (e) {
+              setState(() => _error = '$e');
+            }
+          },
+          child: const Text('Save Return'),
+        ),
+      ],
+    );
+  }
+}
+
+class _InspectItemDialog extends ConsumerStatefulWidget {
+  const _InspectItemDialog({
+    required this.businessId,
+    required this.returnId,
+    required this.item,
+  });
+
+  final String businessId;
+  final String returnId;
+  final ReturnItem item;
+
+  @override
+  ConsumerState<_InspectItemDialog> createState() => _InspectItemDialogState();
+}
+
+class _InspectItemDialogState extends ConsumerState<_InspectItemDialog> {
+  var _outcome = ReturnOutcome.restock;
+  late final TextEditingController _accQtyCtrl;
+  late final TextEditingController _accWtCtrl;
+  final _rejQtyCtrl = TextEditingController(text: '0');
+  final _rejWtCtrl = TextEditingController(text: '0');
+  final _cnAmountCtrl = TextEditingController();
+  final _notesCtrl = TextEditingController();
+  String? _error;
+
+  @override
+  void initState() {
+    super.initState();
+    _accQtyCtrl = TextEditingController(
+      text: widget.item.returnedQuantity.toString(),
+    );
+    _accWtCtrl = TextEditingController(
+      text: Weight.fromMilligrams(
+        widget.item.returnedWeightMg,
+      ).toGramsDecimal().toString(),
+    );
+  }
+
+  @override
+  void dispose() {
+    _accQtyCtrl.dispose();
+    _accWtCtrl.dispose();
+    _rejQtyCtrl.dispose();
+    _rejWtCtrl.dispose();
+    _cnAmountCtrl.dispose();
+    _notesCtrl.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: const Text('Inspect & Resolve Return Item'),
+      content: SizedBox(
+        width: 480,
+        child: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              DropdownButtonFormField<ReturnOutcome>(
+                initialValue: _outcome,
+                isExpanded: true,
+                decoration: const InputDecoration(labelText: 'Outcome'),
+                items: [
+                  for (final o in ReturnOutcome.values)
+                    DropdownMenuItem(value: o, child: Text(o.label)),
+                ],
+                onChanged: (v) {
+                  if (v != null) setState(() => _outcome = v);
+                },
+              ),
+              const SizedBox(height: 12),
+              Wrap(
+                spacing: 12,
+                runSpacing: 12,
+                children: [
+                  SizedBox(
+                    width: 190,
+                    child: TextField(
+                      controller: _accQtyCtrl,
+                      decoration: const InputDecoration(
+                        labelText: 'Accepted Qty',
+                      ),
+                    ),
+                  ),
+                  SizedBox(
+                    width: 210,
+                    child: TextField(
+                      controller: _accWtCtrl,
+                      decoration: const InputDecoration(
+                        labelText: 'Accepted Wt (g)',
+                      ),
+                    ),
+                  ),
+                  SizedBox(
+                    width: 190,
+                    child: TextField(
+                      controller: _rejQtyCtrl,
+                      decoration: const InputDecoration(
+                        labelText: 'Rejected Qty',
+                      ),
+                    ),
+                  ),
+                  SizedBox(
+                    width: 210,
+                    child: TextField(
+                      controller: _rejWtCtrl,
+                      decoration: const InputDecoration(
+                        labelText: 'Rejected Wt (g)',
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+              if (_outcome == ReturnOutcome.creditNote) ...[
+                const SizedBox(height: 12),
+                TextField(
+                  controller: _cnAmountCtrl,
+                  decoration: const InputDecoration(
+                    labelText: 'Credit Note Amount (₹) *',
+                  ),
+                ),
+              ],
+              const SizedBox(height: 12),
+              TextField(
+                controller: _notesCtrl,
+                decoration: const InputDecoration(
+                  labelText: 'Inspection Notes',
+                ),
+              ),
+              if (_error != null) ...[
+                const SizedBox(height: 8),
+                Text(
+                  _error!,
+                  style: TextStyle(color: Theme.of(context).colorScheme.error),
+                ),
+              ],
+            ],
+          ),
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(),
+          child: const Text('Cancel'),
+        ),
+        FilledButton(
+          onPressed: () async {
+            try {
+              final owner = await ref
+                  .read(businessRepositoryProvider)
+                  .getLocalOwnerProfile();
+              final cnPaise = _outcome == ReturnOutcome.creditNote
+                  ? Money.fromRupeesString(_cnAmountCtrl.text).paise
+                  : null;
+              await ref
+                  .read(returnsRepositoryProvider)
+                  .resolveReturnItem(
+                    ResolveReturnItemInput(
+                      businessId: widget.businessId,
+                      returnId: widget.returnId,
+                      returnItemId: widget.item.id,
+                      acceptedQuantity:
+                          int.tryParse(_accQtyCtrl.text.trim()) ?? 0,
+                      acceptedWeightMg: Weight.fromGramsString(
+                        _accWtCtrl.text,
+                      ).milligrams,
+                      rejectedQuantity:
+                          int.tryParse(_rejQtyCtrl.text.trim()) ?? 0,
+                      rejectedWeightMg: Weight.fromGramsString(
+                        _rejWtCtrl.text,
+                      ).milligrams,
+                      outcome: _outcome,
+                      inspectionNotes: _notesCtrl.text,
+                      creditNoteAmountPaise: cnPaise,
+                    ),
+                    actorProfileId: owner?.id,
+                  );
+              ref.invalidate(returnsListProvider);
+              ref.invalidate(stockSummaryProvider);
+              ref.invalidate(stockMovementsProvider);
+              ref.invalidate(customerDuesListProvider);
+              ref.invalidate(customerLedgerProvider);
+              ref.invalidate(ordersListProvider);
+              if (!context.mounted) return;
+              Navigator.of(context).pop();
+            } catch (e) {
+              setState(() => _error = '$e');
+            }
+          },
+          child: const Text('Apply Outcome'),
+        ),
+      ],
     );
   }
 }

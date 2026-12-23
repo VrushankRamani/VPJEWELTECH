@@ -10,12 +10,11 @@ class SilverWholesaleApp extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final router = ref.watch(appRouterProvider);
+
     return MaterialApp.router(
-      title: 'Silver Wholesale Manufacturing',
+      title: 'Silver Wholesale Management',
       debugShowCheckedModeBanner: false,
-      theme: AppTheme.light,
-      darkTheme: AppTheme.dark,
-      themeMode: ThemeMode.light,
+      theme: AppTheme.light(),
       routerConfig: router,
     );
   }
