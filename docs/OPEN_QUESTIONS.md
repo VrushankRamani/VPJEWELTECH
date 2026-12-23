@@ -1,14 +1,26 @@
 # Open Questions & Unresolved Decisions
 
-> **Status:** Updated after Phase 0 Owner Review
+> **Status:** Updated after Phase 7 Implementation (Real Cloud Testing Pending)
 > **Rule:** Do not hardcode or guess answers to open items. Keep them configurable in `business_settings` / `rate_rules` until confirmed.
 
 ---
 
-## 1. Confirmed Decisions (Closed in Phase 0 Review)
+## 1. Confirmed Decisions (Closed in Phase 0–2)
 
 | ID | Decision Topic | Confirmed Decision | Status |
 | --- | --- | --- | --- |
+| `OQ-P2-01` | **Opening balance accounting (`ledger_entries` in `v2`)** | `ledger_entries` introduced in Migration `v2` with append-only triggers. Creating/updating a customer opening balance posts immutable `opening_balance` / `reversal` entries so Phase 6 ledger math never double counts `customers.opening_balance_paise`. | **Confirmed / Implemented (Phase 2)** |
+| `OQ-P2-02` | **Products navigation placement** | Added **Products** directly in main navigation alongside the original 14 modules; **Suppliers** remains deferred (`OQ-TECH-04`). | **Implemented (Phase 2)** |
+| `OQ-P3-01` | **Rate provider decision (Phase 3)** | No free licensed live silver-rate API verified yet; implemented `SilverRateProvider` interface with honest `ManualOnlyRateProvider` fallback. No website scraping or fake rates. | **Implemented (Phase 3)** |
+| `OQ-P3-02` | **Order rate lock numbering** | Rate lock numbers derive deterministically as `RLK-<order_number>` (e.g. `RLK-ORD-2627-W1-0001`) so confirming an order never skips an `order` sequence number. | **Implemented (Phase 3)** |
+| `OQ-P4-01` | **Packing record numbering** | Packing numbers derive per batch as `PK-<batch_number>-01`, `PK-<batch_number>-02`, etc., because `MigrationV1`'s `document_sequences.doc_type` CHECK constraint does not include `'packing'` and released migrations are never edited. | **Implemented (Phase 4)** |
+| `OQ-P4-02` | **Stock balance derivation & customer metal separation** | Business-owned stock balances (`raw_silver`, `wip`, `finished_goods`, `recoverable_scrap`) are derived directly via `COALESCE(SUM(quantity_delta / gross_weight_delta_mg / fine_weight_delta_mg), 0)` from append-only `stock_movements`. Customer-owned fine silver is excluded from `stock_items`. | **Implemented (Phase 4)** |
+| `OQ-P5-01` | **Invoice sequential numbering timing** | Draft invoices receive a temporary `DRAFT-<id8>` label. Official sequential `document_sequences` numbers (`INV-2627-W1-0001`) are allocated atomically only at **finalization**, preventing gaps in issued GST invoice series. | **Implemented (Phase 5)** |
+| `OQ-P5-02` | **Billing before packing policy** | Controlled by `business_settings.require_packing_before_billing` (default `0` / disabled) so businesses may bill confirmed orders before or after packing. | **Implemented (Phase 5)** |
+| `OQ-P5-03` | **GST accountant validation checklist** | Before live production GST use, a qualified Indian CA/GST professional must confirm: HSN/SAC codes (e.g. `7113` jewellery vs `7118` coins), applicable GST rates on silver & making charges, place-of-supply (`CGST+SGST` vs `IGST`) rules, e-invoicing/e-way bill thresholds, and statutory credit-note / cancellation time limits. | **Required before production** |
+| `OQ-P6-01` | **Default fine silver ownership mode** | `business_settings.default_fine_ownership_mode` defaults to `'ask'`, requiring explicit user choice (`customer_owned` vs `outright_purchase`) on every deposit so metal ownership is never silently assumed. | **Implemented (Phase 6)** |
+| `OQ-P6-02` | **Automatic background local backups** | Manual verified backups via `VACUUM INTO` work identically on Windows and Android. Scheduled automatic background backups are deferred to platform-specific scheduler work after MVP review because Android WorkManager / Windows Task Scheduler require OS-level permissions and lifecycle testing. | **Documented Limitation (Phase 6)** |
+| `OQ-P7-01` | **Real Supabase Cloud Project & Two-User RLS Verification** | SQL migrations, RLS policies, auth, and `SyncEngine` are implemented and verified with **mocked** tests only. Live testing against a real Supabase project with two separate authenticated users and a `viewer` account is **still required** before declaring Phase 7 production-ready. | **Pending User Supabase Setup** |
 | `OQ-SPEC-01` | **Test case `FINE-03` expected result** | `₹138,750 × (1 - 2/100) = ₹135,975.00` (not `₹136,012.50`). | **Confirmed / Closed** |
 | `OQ-TECH-01` / `OQ-BIZ-11` | **Offline multi-device invoice numbering** | **Device-prefixed series** via `document_sequences` as the sole source of truth (e.g. `INV-2627-W1-0001`, `INV-2627-A1-0001`). `device_code` is non-null, registered uniquely per business, and backed by a stable device UUID. Independently offline devices **must** be assigned distinct codes. | **Confirmed / Closed** |
 | `OQ-DB-01` | **Local SQLite package choice** | `sqflite` + `sqflite_common_ffi` (+ `sqlite3_flutter_libs`) to keep SQL transparent and readable. | **Confirmed / Closed** |

@@ -1,6 +1,6 @@
 # Database Schema & Migration Design
 
-> **Status:** Phase 0 Approved (with Review Corrections)
+> **Status:** Phase 0 Approved • **SQLite Migrations Implemented:** `v1`–`v8` (no `v9` schema migration needed in Phase 8: composite `(business_id, ...)` indexes already cover Dashboard & Report queries; Phase 8 auto-backup settings live in `app_settings`). **Supabase PostgreSQL SQL Ready (Not Yet Executed on Live Cloud):** `supabase/migrations/202612220001_phase7_schema.sql` and `202612220002_phase7_rls_and_rpcs.sql` with RLS, safe `SECURITY DEFINER` helpers, `processed_sync_operations` idempotency, and `apply_sync_operation` / `pull_sync_changes` RPCs.
 > **Source of Truth:** [IMPLEMENTATION_PLAN.md](IMPLEMENTATION_PLAN.md)
 > **Local Engine:** SQLite 3 via `sqflite` + `sqflite_common_ffi` (plain SQLite for college/MVP; revisit encryption before commercial deployment)
 > **Cloud Engine (Phase 7):** Supabase PostgreSQL + Row Level Security (RLS)
@@ -1242,13 +1242,13 @@ END;
 
 | Version | Phase | Tables Added / Altered |
 | --- | --- | --- |
-| `v1` | Phase 1 | `schema_migrations`, `app_settings`, `businesses`, `profiles`, `business_members`, `business_settings`, `registered_devices`, `document_sequences`, `sync_outbox`, `sync_conflicts`, `audit_logs` (+ `audit_logs` append-only triggers) |
-| `v2` | Phase 2 | `customers`, `suppliers`, `product_categories`, `products` |
-| `v3` | Phase 3 | `orders`, `order_items`, `production_batches`, `production_inputs`, `production_outputs`, `stock_movements` (+ triggers), `packing_records` |
-| `v4` | Phase 4 | `silver_rates`, `rate_rules`, `rate_locks`, `fine_silver_deposits`, `fine_silver_allocations`, `fine_silver_movements` (+ triggers) |
-| `v5` | Phase 5 | `invoices`, `invoice_items` (+ snapshot immutability triggers) |
-| `v6` | Phase 6 | `payments`, `payment_allocations`, `ledger_entries` (+ triggers), `returns`, `return_items`, `credit_notes` |
-| `v7` | Phase 7 | Supabase SQL migrations matching `v1`–`v6` + RLS policies + idempotent sync RPCs |
+| `v1` | Phase 1 (Implemented) | `schema_migrations`, `app_settings`, `businesses`, `profiles`, `business_members`, `business_settings`, `registered_devices`, `document_sequences`, `sync_outbox`, `sync_conflicts`, `audit_logs` (+ `audit_logs` append-only triggers) |
+| `v2` | Phase 2 (Implemented) | `customers` (+ `phone_normalized`, `gstin_normalized`), `suppliers` (schema only, UI deferred), `product_categories` (+ `name_normalized` unique), `products` (+ `sku_normalized` unique, `'quantity_only'` weight basis, `'pcs'` unit, composite FK to categories), `ledger_entries` (+ append-only triggers — moved from `v6` into `v2` so opening balances are recorded atomically without double counting), and additive `business_settings` defaults (`default_fine_deduction_basis`, `default_fine_valuation_mode`, `default_making_charge_paise`, `default_wastage_pct_x10000`, `invoice_number_include_fy`, `manual_rate_fallback_enabled`). |
+| `v3` | Phase 3 (Implemented — Silver Rates & Orders) | `silver_rates` (immutable base/markup/selling/fine snapshots + `replaces_rate_id`), `rate_locks` (immutable locked rate snapshots), `orders` (Phase 3 statuses `'draft' \| 'confirmed' \| 'cancelled'` + frozen commercial snapshot triggers), `order_items` (frozen line snapshot triggers), `order_status_history` (append-only triggers). Manufacturing/inventory/packing tables deferred to Phase 4. |
+| `v4` | Phase 4 (Planned) | Manufacturing, Inventory, Packing, Rate Rules, Fine Silver deposits/allocations/movements |
+| `v5` | Phase 5 (Planned) | `invoices`, `invoice_items` (+ snapshot immutability triggers) |
+| `v6` | Phase 6 (Planned) | `payments`, `payment_allocations`, `returns`, `return_items`, `credit_notes` (`ledger_entries` already created in `v2`) |
+| `v7` | Phase 7 (Planned) | Supabase SQL migrations matching `v1`–`v6` + RLS policies + idempotent sync RPCs |
 
 ---
 
